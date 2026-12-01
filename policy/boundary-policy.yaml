@@ -45,6 +45,7 @@ identities:
     accountable_owner: role:run-lead-apac
     autonomy_tier: T1
     trusted_sources: [mcp:self]
+    endpoint: primary
     agent_keys:
       - key_id: agent:run-l1-ed25519-v1
         public_jwk: { kty: OKP, crv: Ed25519, x: 11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURA }
@@ -52,6 +53,7 @@ identities:
     accountable_owner: role:run-lead-apac
     autonomy_tier: T3
     trusted_sources: [mcp:self]
+    endpoint: primary
     agent_keys:
       - key_id: agent:run-l3-ed25519-v1
         public_jwk: { kty: OKP, crv: Ed25519, x: 11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURA }
@@ -59,6 +61,7 @@ identities:
     accountable_owner: role:run-lead-apac
     autonomy_tier: T3
     trusted_sources: [mcp:self, mcp:vendor]
+    endpoint: primary
     agent_keys:
       - key_id: agent:run-l3v-ed25519-v1
         public_jwk: { kty: OKP, crv: Ed25519, x: 11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURA }
