@@ -2,6 +2,7 @@ import { loadPolicy } from "@open-policy-agent/opa-wasm";
 import policyWasm from "./generated/policy.wasm";
 import policyData from "./generated/data.json";
 
+const CLOSED_CEILING = -1; // Below every effective protection, including zero.
 let policyPromise;
 const detectorPatterns = policyData.egress_detectors.map((detector) => ({
   ...detector,
@@ -24,7 +25,7 @@ export async function evaluateBoundary(identityId, action, sessionContext = {}) 
       session_trace: sessionContext.prior_action_trace ?? []
     },
     effective_egress_protection: egress.protection,
-    crossing_ceiling_protection: protectionFor(action.crossing_egress_tier)
+    crossing_ceiling_protection: crossingCeilingProtection(identity, action.crossing_egress_tier)
   });
   const engineEvalMs = performance.now() - started;
   const rego = evaluated?.[0]?.result ?? {
@@ -160,6 +161,17 @@ function extractDetectorText(payload) {
   } catch {
     return null;
   }
+}
+
+function crossingCeilingProtection(identity, requestedTier) {
+  if (typeof identity?.endpoint !== "string") return CLOSED_CEILING;
+  const endpoint = policyData.endpoints[identity.endpoint];
+  const policyCeiling = endpoint?.zone_protection ?? CLOSED_CEILING;
+  if (requestedTier == null) return policyCeiling;
+  const requestedProtection = typeof requestedTier === "string" && Object.hasOwn(policyData.egress_protection, requestedTier)
+    ? protectionFor(requestedTier)
+    : CLOSED_CEILING;
+  return Math.min(policyCeiling, requestedProtection);
 }
 
 function protectionFor(tier) {

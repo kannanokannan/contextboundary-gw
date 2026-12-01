@@ -97,6 +97,7 @@
       "trusted_sources": [
         "mcp:self"
       ],
+      "endpoint": "primary",
       "agent_keys": [
         {
           "key_id": "agent:run-l1-ed25519-v1",
@@ -116,6 +117,7 @@
       "trusted_sources": [
         "mcp:self"
       ],
+      "endpoint": "primary",
       "agent_keys": [
         {
           "key_id": "agent:run-l3-ed25519-v1",
@@ -136,6 +138,7 @@
         "mcp:self",
         "mcp:vendor"
       ],
+      "endpoint": "primary",
       "agent_keys": [
         {
           "key_id": "agent:run-l3v-ed25519-v1",

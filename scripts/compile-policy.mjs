@@ -83,8 +83,15 @@ function validatePolicy(value) {
   for (const key of ["tiers", "egress_tiers", "egress_detectors", "identities", "capabilities", "endpoints", "audit"]) {
     if (value?.[key] === undefined) throw new Error(`Policy is missing ${key}`);
   }
+  const endpointIds = new Set(value.endpoints.map((endpoint) => endpoint.id));
   for (const identity of value.identities) {
     if (!identity.accountable_owner) throw new Error(`Identity ${identity.id} has no accountable_owner`);
+    if (typeof identity.endpoint !== "string" || identity.endpoint.length === 0) {
+      throw new Error(`Identity ${identity.id} has no endpoint`);
+    }
+    if (!endpointIds.has(identity.endpoint)) {
+      throw new Error(`Identity ${identity.id} references unknown endpoint ${identity.endpoint}`);
+    }
     if (!Array.isArray(identity.agent_keys) || identity.agent_keys.length === 0) throw new Error(`Identity ${identity.id} has no registered agent public key`);
     for (const key of identity.agent_keys) {
       if (!key?.key_id || key?.public_jwk?.kty !== "OKP" || key?.public_jwk?.crv !== "Ed25519" || typeof key?.public_jwk?.x !== "string" || Object.hasOwn(key.public_jwk, "d")) {
