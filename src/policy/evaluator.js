@@ -34,10 +34,9 @@ export async function evaluateBoundary(identityId, action, sessionContext = {}) 
     reason: "closed_by_default",
     obligations: []
   };
-  const approvalRequired = rego.obligations?.some((obligation) => obligation.approval_required);
 
   return {
-    decision: approvalRequired ? "approve" : rego.decision,
+    decision: rego.decision,
     rule_id: rego.rule_id,
     reason: rego.reason,
     obligations: rego.obligations ?? [],

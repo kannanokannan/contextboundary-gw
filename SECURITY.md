@@ -31,3 +31,13 @@ contextboundary-gw is a security-relevant component whose policy decisions are e
 - **Exposure:** no known deployments of v1.1.0.
 - **Regression test:** conformance scenario S-R4-05.
 - **Action:** upgrade to v1.2.0.
+
+### R4 not applied to tool responses (fixed in v2.0.0)
+
+- **Affected:** v1.2.0 and earlier.
+- **Issue:** `tools/call` evaluated the invocation (R1–R3), then returned the upstream response without R4 classification. R4 ran only on `egress` actions submitted to `boundary/evaluate`. A tool response more sensitive than the crossing allows could therefore reach the caller. The v1.2.0 fix above corrected how R4 computes its ceiling; on the `tools/call` path, R4 was not applied at all.
+- **Fix:** v2.0.0 classifies every `tools/call` upstream result and error under R4 before release. A denied response returns the decision and no upstream content; a streamed or unparseable response is denied.
+- **Found by:** internal conformance work (ContextBoundary G3). Fixed 2026-12-03.
+- **Exposure:** no known deployments.
+- **Regression tests:** conformance scenarios S-AUD-08 and S-AUD-09; the interception suite's response-path tests.
+- **Action:** upgrade to v2.0.0.

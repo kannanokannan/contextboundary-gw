@@ -35,7 +35,7 @@ decision := {
   capability := data.capabilities[input.action.capability]
   identity.tier_ordinal >= capability.required_tier_ordinal
 } else := {
-  "decision": "deny",
+  "decision": "step_up",
   "rule_id": "R3",
   "reason": "tier_escalation",
   "obligations": [{
@@ -124,6 +124,18 @@ decision := {
   count(valid) > 0
   requested := object.get(input.action, "requested_target", "")
   target := choose_target(requested, valid)
+} else := {
+  "decision": "step_up",
+  "rule_id": "R3",
+  "reason": "closed_by_default",
+  "obligations": [{
+    "approval_required": true,
+    "approver_role": data.metadata.default_approver_role,
+    "reason": "closed_by_default",
+    "rule_id": "R3",
+  }],
+} if {
+  data.metadata.default_decision == "step_up"
 }
 
 valid_fallbacks(endpoint) := [

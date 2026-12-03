@@ -2,9 +2,11 @@ import { canonicalize, hashIntentEnvelope, safeIntentEnvelope, sha256Hex } from 
 import { actionCommitment, verifyAgentReceiptEvent } from "../identity/signatures.js";
 import { signGatewaySeal, verifyGatewaySeal } from "../identity/gateway-key.js";
 
+import { replayDecision, authorityPath } from "./replay.js";
+
 const GENESIS_PREFIX = "cb-audit-genesis";
 
-export async function createSealedReceipt({ sessionId = crypto.randomUUID(), identity, action, result, policyHash, retention, gatewayKey, envelopeContext = null, agentAuth = null, r4Context = null }) {
+export async function createSealedReceipt({ sessionId = crypto.randomUUID(), identity, action, result, policyHash, retention, gatewayKey, envelopeContext = null, agentAuth = null, r4Context = null, derivedEgress = null }) {
   if (!gatewayKey) throw new Error("GATEWAY_ED25519_PRIVATE_JWK is required to issue an R6 receipt");
   const timestamp = new Date().toISOString();
   const sessionSpanId = crypto.randomUUID();
@@ -38,6 +40,24 @@ export async function createSealedReceipt({ sessionId = crypto.randomUUID(), ide
     ...(r4Context?.defer_reason ? { defer_reason: r4Context.defer_reason } : {})
   });
   const intermediate = [start, decision];
+  if (derivedEgress) {
+    if (action.type !== "invoke" || result.decision !== "allow" || !agentAuth?.ok
+      || derivedEgress.action.type !== "egress" || derivedEgress.action.capability !== action.capability)
+      throw new Error("Derived egress requires an authorized parent invoke");
+    const { action: egressAction, result: egressResult, r4Context: egressContext } = derivedEgress;
+    intermediate.push(await hashEvent({
+      ...base, timestamp: new Date().toISOString(), span_id: crypto.randomUUID(),
+      seq: intermediate.length, event_type: "egress", prev_hash: decision.event_hash, parent_span_id: decision.span_id,
+      action: await actionCommitment(egressAction), decision: egressResult.decision, rule_id: egressResult.rule_id, reason: egressResult.reason,
+      egress_tier_seen: egressResult.egress_tier_seen ?? null, detector_id: egressResult.detector_id ?? null, obligation: egressResult.obligation ?? null,
+      replay_inputs: replayInputs(egressAction, egressResult), in_envelope: egressResult.in_envelope === true,
+      envelope_failing_dimension: egressResult.envelope_failing_dimension ?? null,
+      agent_sig: null, agent_key_id: null, nonce: null, agent_timestamp: null, agent_seq: null,
+      ...(egressContext?.original_action_hash ? { original_action_hash: egressContext.original_action_hash } : {}),
+      ...(egressContext?.transform_id ? { transform_id: egressContext.transform_id } : {}),
+      ...(egressContext?.resulting_action_hash ? { resulting_action_hash: egressContext.resulting_action_hash } : {})
+    }));
+  }
   if (result.envelope_amendment_required) {
     intermediate.push(await hashEvent({
       ...base, span_id: crypto.randomUUID(), seq: intermediate.length, event_type: "envelope.amend", prev_hash: intermediate.at(-1).event_hash, parent_span_id: sessionSpanId,
@@ -73,17 +93,36 @@ export async function verifyReceipt(receipt, publicKeys) {
   }
 
   const seenNonces = new Set();
+  const verifiedEvents = [];
   for (let index = 0; index < events.length; index += 1) {
     const event = events[index];
     if (event.seq !== index) return invalid("gap_detected", `expected seq ${index}, found ${event.seq}`);
     if (event.session_id !== sessionId) return invalid("event_altered", "events belong to different sessions");
     if (event.policy_hash !== policyHash) return invalid("policy_substituted", "events use different policy hashes");
-    if (requiresAgentSignature(event)) {
+    if (requiresAgentSignature(event) && event.rule_id === "E1") {
+      if (event.decision !== "deny" || !["identity_unverified","replay_detected"].includes(event.reason) || event.agent_sig != null)
+        return invalid("agent_sig_invalid", "E1 must be a pre-rule denial without agent signature");
+      verifiedEvents.push({seq:event.seq,agent_authenticated:false});
+    } else if (requiresAgentSignature(event) && event.event_type === "egress" && event.agent_sig == null) {
+      // A response classification is made by the gateway, not requested by the agent.
+      // Require the immediately preceding, authenticated, allowed invoke in this same request chain.
+      const parent = events[index - 1];
+      const parentVerified = verifiedEvents.some(e => e.seq === parent?.seq && e.agent_authenticated);
+      if (index !== 2 || events.length !== 4 || events[0]?.event_type !== "session.start" || !parentVerified
+        || parent?.event_type !== "invoke" || parent.action?.type !== "invoke" || parent.decision !== "allow"
+        || event.parent_span_id !== parent.span_id || event.agent_id !== parent.agent_id
+        || event.action?.type !== "egress" || event.action.capability !== parent.action.capability
+        || event.accountable_owner !== parent.accountable_owner || event.tier_in_force !== parent.tier_in_force
+        || [event.agent_key_id, event.nonce, event.agent_timestamp, event.agent_seq].some(value => value != null))
+        return invalid("agent_sig_invalid", "gateway-derived egress has no verified parent invoke");
+      verifiedEvents.push({ seq:event.seq, agent_authenticated:false });
+    } else if (requiresAgentSignature(event)) {
       if (!event.agent_sig || !event.agent_key_id || !event.nonce || !Number.isInteger(event.agent_seq) || !event.agent_timestamp) return invalid("agent_sig_invalid", "decision event is missing agent signature evidence");
       if (seenNonces.has(event.nonce)) return invalid("replay_detected", "receipt reuses an agent nonce");
       seenNonces.add(event.nonce);
       const agentVerified = await verifyAgentReceiptEvent(event, publicKeys?.agent_keys);
       if (!agentVerified.ok) return invalid(agentVerified.code, "agent signature does not verify against the registered public key");
+      verifiedEvents.push({seq:event.seq,agent_authenticated:true});
     }
     const expectedHash = await sha256Hex(canonicalize(withoutHashAndSignature(event)));
     if (event.event_hash !== expectedHash) return invalid("event_altered", `event ${index} hash does not match`);
@@ -96,9 +135,25 @@ export async function verifyReceipt(receipt, publicKeys) {
   if (seal.event_count !== events.length - 1 || seal.sealed_final_hash !== events.at(-2).event_hash) return invalid("seal_sig_invalid", "seal count or final hash does not match");
   const gatewayPublicKey = publicKeys?.gateway_keys?.[seal.gateway_key_id];
   if (!gatewayPublicKey || !(await verifyGatewaySeal(gatewayPublicKey, withoutHashAndSignature(seal), seal.seal_sig))) return invalid("seal_sig_invalid", "gateway Ed25519 seal does not verify");
-  return { valid: true, code: "intact", event_count: events.length };
+  return { valid: true, code: "intact", event_count: events.length, events: verifiedEvents };
 }
 
+export async function replayReceipt(receipt, publicKeys, artifact) {
+  const verified = await verifyReceipt(receipt, publicKeys);
+  if (!verified.valid) return verified;
+  if (!artifact || await policyArtifactHash(artifact) !== receipt.events[0].policy_hash)
+    return invalid("policy_substituted", "supplied policy artifact differs from recorded hash");
+  const path = [];
+  for (const event of receipt.events.filter(requiresAgentSignature)) {
+    if (event.rule_id === "E1") continue;
+    const expected = replayDecision(event, artifact);
+    if (!expected) return invalid("replay_insufficient", "recorded evidence is insufficient for policy replay");
+    if (event.decision !== expected.decision || event.rule_id !== expected.rule_id)
+      return invalid("log_policy_divergence", "recorded decision does not replay under the supplied policy");
+    path.push(authorityPath(event));
+  }
+  return {valid:true,code:"equivalent",authority_path:path};
+}
 export { canonicalize };
 
 async function hashEvent(event) {
@@ -115,6 +170,7 @@ function replayInputs(action, result) {
 }
 
 function eventTypeFor(action) {
+  if (action?.type === "continuity") return "reroute";
   return ["discover", "invoke", "egress", "reroute"].includes(action?.type) ? action.type : "invoke";
 }
 

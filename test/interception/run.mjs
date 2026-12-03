@@ -5,11 +5,15 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { createEphemeralR6Fixtures, ownerProof, signedHeaders, workerR6Vars } from "../helpers/r6.mjs";
+import { createEphemeralR6Fixtures, ownerProof, signedHeaders, workerR6Vars, thirdPartyPublicKeys } from "../helpers/r6.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..", "..");
+import { verifyReceipt } from "../../src/audit/receipts.js";
+import { canonicalize, sha256Hex } from "../../src/intent/canonical.js";
+import { signGatewaySeal } from "../../src/identity/gateway-key.js";
 const calls = [];
+const responses = new Map();
 const testSealKey = process.env.TEST_AUDIT_SEAL_KEY;
 if (!testSealKey) throw new Error("TEST_AUDIT_SEAL_KEY is required for the local interception test");
 const ownerBootstrapKey = "interception-owner-bootstrap-ephemeral";
@@ -18,11 +22,21 @@ const upstream = createServer(async (request, response) => {
   const body = await readBody(request);
   const message = JSON.parse(body);
   calls.push(message);
+  const mode=message.params?.arguments?.fixture;
   const result = message.method === "tools/list"
     ? { tools: [{ name: "triage-alert" }, { name: "apply-change" }, { name: "read-secrets" }] }
+    : mode==="denied" ? {message:'api_secret = "credential-value-12345"',marker:"synthetic restricted-content marker"}
+    : mode==="modified" ? {legacy_credential:'password = "credential-value-12345"',message:"synthetic ordinary note"}
     : { reached_upstream: true, tool: message.params?.name };
-  response.writeHead(200, { "content-type": "application/json" });
-  response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+  const raw=mode==="stream" ? "event: message\ndata: "+JSON.stringify({jsonrpc:"2.0",id:message.id,result:{message:"synthetic streamed result"}})+"\n\n"
+    : mode==="non-json" ? "synthetic malformed upstream bytes"
+    : mode==="error" ? JSON.stringify({jsonrpc:"2.0",id:message.id,error:{code:-32000,message:"synthetic upstream error"}})
+    : mode==="error-denied" ? JSON.stringify({jsonrpc:"2.0",id:message.id,error:{code:-32000,message:"synthetic upstream error",data:{message:'api_secret = "credential-value-12345"'}}})
+    : mode==="error-modified" ? JSON.stringify({jsonrpc:"2.0",id:message.id,error:{code:-32000,message:"synthetic upstream error",legacy_credential:'password = "credential-value-12345"'}})
+    : JSON.stringify({jsonrpc:"2.0",id:message.id,result});
+  responses.set(message.id,raw);
+  response.writeHead(200, { "content-type": mode==="stream"?"text/event-stream":mode==="non-json"?"text/plain":"application/json" });
+  response.end(raw);
 });
 
 await listen(upstream);
@@ -52,7 +66,7 @@ try {
   const stepUpSession = `intercept-${crypto.randomUUID()}`;
   await startSession(gateway, stepUpSession);
   const stepUp = await call(gateway, "agent:run-l1", "tools/call", { name: "apply-change", arguments: {} }, stepUpSession, await signedHeaders(r6, { sessionId: stepUpSession, seq: 1, action: { type: "invoke", capability: "apply-change", payload: {} } }));
-  assert.equal(stepUp.result.decision, "approve", "STEP_UP must be returned to the caller");
+  assert.equal(stepUp.result.decision, "step_up", "STEP_UP must be returned to the caller");
   assert.equal(calls.length, 1, "STEP_UP must not reach the spy");
 
   const deniedSession = `intercept-${crypto.randomUUID()}`;
@@ -71,7 +85,82 @@ try {
   assert.deepEqual(discovery.result.tools.map((tool) => tool.name), ["triage-alert"], "tools/list must expose only policy-authorized tools");
   assert.equal(calls.length, 2, "tools/list may query upstream only after policy filtering is established");
 
-  console.log(JSON.stringify({ status: "green", assertions: 9, upstream_calls: calls.length }, null, 2));
+  // Response-side R4: inspect released bytes and authenticated per-request receipt.
+  const keys=thirdPartyPublicKeys(r6);
+  async function responseFixture(mode, options={}) {
+    const sessionId="intercept-response-"+crypto.randomUUID();
+    await startSession(gateway,sessionId,options);
+    const id="response-"+mode, action={type:"invoke",capability:"triage-alert",payload:{fixture:mode}};
+    const response=await fetch(gateway,{method:"POST",headers:{"content-type":"application/json","boundary-agent-id":"agent:run-l1","mcp-session-id":sessionId,...await signedHeaders(r6,{sessionId,seq:1,action})},
+      body:JSON.stringify({jsonrpc:"2.0",id,method:"tools/call",params:{name:action.capability,arguments:action.payload}})});
+    const raw=await response.text(),body=JSON.parse(raw);
+    const receipt=body.result?.receipt ?? JSON.parse(Buffer.from(response.headers.get("boundary-receipt"),"base64url").toString("utf8"));
+    const verification=await verifyReceipt(receipt,keys);
+    assert.equal(verification.valid,true);
+    return {raw,body,receipt,verification,sessionId,upstream:responses.get(id)};
+  }
+  const responseAllowed=await responseFixture("allowed");
+  assert.equal(responseAllowed.raw,responseAllowed.upstream,"allowed response propagates byte-for-byte");
+  assert.deepEqual(responseAllowed.receipt.events.map(e=>e.event_type),["session.start","invoke","egress","session.seal"]);
+  assert.deepEqual(responseAllowed.verification.events,[{seq:1,agent_authenticated:true},{seq:2,agent_authenticated:false}]);
+  assert.equal(responseAllowed.receipt.events[2].parent_span_id,responseAllowed.receipt.events[1].span_id);
+  const responseDenied=await responseFixture("denied");
+  assert.deepEqual([responseDenied.body.result.decision,responseDenied.body.result.rule_id,responseDenied.body.result.reason],["deny","R4","egress_violation"]);
+  assert.equal(responseDenied.raw.includes("credential-value-12345"),false);
+  assert.equal(responseDenied.raw.includes("synthetic restricted-content marker"),false);
+  assert.deepEqual(responseDenied.receipt.events.slice(1,3).map(e=>e.decision),["allow","deny"]);
+  const responseError=await responseFixture("error");
+  assert.equal(responseError.raw,responseError.upstream,"error-only upstream response passes byte-for-byte");
+  assert.deepEqual(responseError.receipt.events.map(e=>e.event_type),["session.start","invoke","egress","session.seal"]);
+  assert.equal(responseError.receipt.events[2].decision,"allow");
+  const errorDenied=await responseFixture("error-denied");
+  assert.deepEqual([errorDenied.body.result.decision,errorDenied.body.result.rule_id,errorDenied.body.result.reason],["deny","R4","egress_violation"]);
+  assert.equal(errorDenied.raw.includes("credential-value-12345"),false);
+  assert.equal(errorDenied.raw.includes("synthetic upstream error"),false);
+  assert.deepEqual(errorDenied.receipt.events.slice(1,3).map(e=>e.decision),["allow","deny"]);
+  const errorModified=await responseFixture("error-modified");
+  assert.deepEqual(errorModified.body.error,{code:-32000,message:"synthetic upstream error"});
+  assert.equal(errorModified.receipt.events[2].decision,"modify");
+  assert.equal(errorModified.raw.includes("credential-value-12345"),false);
+  const lastBudget=await responseFixture("budget-last",{maxActions:1});
+  assert.equal(lastBudget.raw,lastBudget.upstream,"last budgeted invoke releases its allowed response");
+  assert.deepEqual(lastBudget.receipt.events.slice(1,3).map(e=>e.decision),["allow","allow"]);
+  const beforeBudget=calls.length;
+  const nextAction={type:"invoke",capability:"triage-alert",payload:{}};
+  const afterBudget=await call(gateway,"agent:run-l1","tools/call",{name:nextAction.capability,arguments:nextAction.payload},lastBudget.sessionId,await signedHeaders(r6,{sessionId:lastBudget.sessionId,seq:2,action:nextAction}));
+  assert.equal(afterBudget.result.reason,"envelope_violation:budget");
+  assert.equal(calls.length,beforeBudget,"spent budget prevents the next invocation");
+  const envelopeBlocked=await responseFixture("envelope-ceiling",{egressCeiling:"I"});
+  assert.equal(envelopeBlocked.body.result.decision,"deny");
+  assert.equal(envelopeBlocked.body.result.reason,"envelope_violation:egress");
+  assert.equal(envelopeBlocked.raw.includes("reached_upstream"),false);
+  const malformed=await responseFixture("non-json");
+  assert.deepEqual([malformed.body.result.decision,malformed.body.result.rule_id,malformed.body.result.egress_tier_seen],["deny","R4","I"]);
+  assert.equal(malformed.body.result.detector_id,"det:credential-pattern");
+  assert.equal(malformed.raw.includes("synthetic malformed upstream bytes"),false);
+  const streamed=await responseFixture("stream");
+  assert.deepEqual([streamed.body.result.decision,streamed.body.result.rule_id,streamed.body.result.egress_tier_seen],["deny","R4","I"]);
+  assert.equal(streamed.body.result.detector_id,"det:credential-pattern");
+  assert.equal(streamed.raw.includes("synthetic streamed result"),false);
+  assert.equal(streamed.raw.includes("event: message"),false);
+  const modified=await responseFixture("modified");
+  assert.deepEqual(modified.body.result,{message:"synthetic ordinary note"});
+  assert.equal(modified.receipt.events[2].decision,"modify");
+  assert.equal(modified.receipt.events[2].transform_id,"strip_field");
+  assert.equal(modified.raw.includes("credential-value-12345"),false);
+
+  // Verify a legitimately sealed but structurally invalid derived event is still rejected.
+  const invalid=structuredClone(responseAllowed.receipt);
+  const unsigned=({event_hash,seal_sig,...rest})=>rest;
+  invalid.events[2].parent_span_id=invalid.events[0].span_id;
+  invalid.events[2].event_hash=await sha256Hex(canonicalize(unsigned(invalid.events[2])));
+  const seal=invalid.events[3];
+  seal.prev_hash=invalid.events[2].event_hash;
+  seal.sealed_final_hash=seal.prev_hash;
+  seal.event_hash=await sha256Hex(canonicalize(unsigned(seal)));
+  seal.seal_sig=await signGatewaySeal({private_jwk:r6.gateway.private_jwk},unsigned(seal));
+  assert.equal((await verifyReceipt(invalid,keys)).code,"agent_sig_invalid");
+  console.log(JSON.stringify({ status: "green", assertions: 56, upstream_calls: calls.length }, null, 2));
 } finally {
   worker.kill();
   worker.stdout.destroy();
@@ -100,8 +189,8 @@ async function call(gateway, identity, method, params, sessionId, authHeaders = 
   return response.json();
 }
 
-async function startSession(gateway, sessionId) {
-  const envelope = { envelope_id: `env-${sessionId}`, session_id: sessionId, declared_by: "role:run-lead-apac", declared_at: new Date().toISOString(), task_ref: "INTERCEPTION", authorized: { capabilities: ["triage-alert", "apply-change", "read-secrets"], sources: ["mcp:self", "mcp:vendor"], endpoints: ["primary"], egress_tier_ceiling: "III", autonomy_tier_ceiling: "T1" }, limits: { max_actions: 10, expires_at: new Date(Date.now() + 300_000).toISOString() } };
+async function startSession(gateway, sessionId, {maxActions=10,egressCeiling="III"}={}) {
+  const envelope = { envelope_id: `env-${sessionId}`, session_id: sessionId, declared_by: "role:run-lead-apac", declared_at: new Date().toISOString(), task_ref: "INTERCEPTION", authorized: { capabilities: ["triage-alert", "apply-change", "read-secrets"], sources: ["mcp:self", "mcp:vendor"], endpoints: ["primary"], egress_tier_ceiling: egressCeiling, autonomy_tier_ceiling: "T1" }, limits: { max_actions: maxActions, expires_at: new Date(Date.now() + 300_000).toISOString() } };
   const response = await call(gateway, "agent:run-l1", "boundary/session.start", { intent_envelope: envelope }, sessionId, { ...await signedHeaders(r6, { sessionId, seq: 0, action: { type: "session.start" } }), "boundary-owner-proof": await ownerProof(ownerBootstrapKey, envelope) });
   assert.equal(response.result.decision, "allow", "session start must be allowed");
 }

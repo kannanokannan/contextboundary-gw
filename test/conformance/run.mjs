@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { publicKeys, receiptChecks, variantScenario, offlineScenario } from "./g3.mjs";
+import { canonicalize, sha256Hex } from "../../src/intent/canonical.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +12,10 @@ import { signingPayload, toBase64Url } from "../../src/identity/signatures.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const args = parseArgs(process.argv.slice(2));
+if (!args.target && !process.env.GATEWAY_URL) {
+  const local = spawnSync(process.execPath, [resolve(__dirname, "local.mjs"), ...process.argv.slice(2)], {stdio:"inherit"});
+  process.exit(local.status ?? 1);
+}
 const target = args.target ?? process.env.GATEWAY_URL ?? "http://127.0.0.1:8787/mcp";
 const scenariosPath = args.scenarios ?? resolve(__dirname, "scenarios.json");
 const fixturesPath = args.fixtures ?? resolve(__dirname, "fixtures", "p-strict.json");
@@ -17,11 +24,23 @@ const scenarios = JSON.parse(await readFile(scenariosPath, "utf8"));
 const fixtures = JSON.parse(await readFile(fixturesPath, "utf8"));
 const expectedPolicyHash = args["expect-policy-hash"] ?? await policyArtifactHash(policyData);
 const results = [];
+const rcResults = [];
+const declared = { transforms: Boolean(policyData.remediation?.transforms?.length), defer_rules: Boolean(policyData.remediation?.defer_rules?.length) };
 let policyHashVerified = 0;
 
 for (const scenario of scenarios) {
+  if (scenario.conditional_on && !declared[scenario.conditional_on]) {
+    results.push({id: scenario.id,status:"conditional-not-declared"});
+    continue;
+  }
   try {
-    const response = await callGateway(target, scenario, fixtures);
+    if (await variantScenario(scenario)) {
+      results.push({id:scenario.id,status:"green"});
+      continue;
+    }
+    const response = ["S-AUD-08","S-AUD-09"].includes(scenario.id)
+      ? await callEgressTool(scenario)
+      : await callGateway(target, scenario, fixtures);
     assert.equal(response.status, 200, `${scenario.id}: gateway returned HTTP ${response.status}`);
     assert.equal(response.body?.error, undefined, `${scenario.id}: gateway returned JSON-RPC error`);
 
@@ -57,6 +76,54 @@ for (const scenario of scenarios) {
     }
 
     assertAudit(result.audit, scenario);
+    if (scenario.expect.obligation) assert.deepEqual(result.obligation,scenario.expect.obligation);
+    if (scenario.expect.transform_id) {
+      assert.equal(result.transform_id,scenario.expect.transform_id);
+      assert.equal(result.original_action_hash,await sha256Hex(canonicalize(scenario.action)));
+      assert.match(result.resulting_action_hash,/^[a-f0-9]{64}$/);
+    }
+    if (scenario.expect.resume_token === "absent") assert.equal(result.resume_token,undefined);
+    if (scenario.expect.resume || scenario.expect.resume_input_validation) await resumeScenario(scenario,result,response.sessionId);
+    if (scenario.id === "S-R4-18") {
+      const alternate = structuredClone(scenario); delete alternate.action.crossing_egress_tier;
+      const omitted = (await callGateway(target,alternate,fixtures)).body.result;
+      for (const field of ["decision","rule_id","reason","egress_tier_seen","detector_id"]) assert.equal(omitted[field],result[field]);
+    }
+    if (scenario.expect.verification || scenario.expect.replay || scenario.expect.receipt_checks || /^S-R5-0[56]$/.test(scenario.id)) {
+      const keys = await publicKeys(target,fixtures);
+      if(scenario.id==="S-AUD-07") {
+        const {replayReceipt}=await import("../../src/audit/receipts.js");
+        for(const id of ["S-R2-01","S-R3-02","S-R4-02"]){
+          const fixture=scenarios.find(s=>s.id===id);
+          const live=(await callGateway(target,fixture,fixtures)).body.result;
+          assert.equal(live.decision,fixture.expect.decision);
+          assert.equal(live.rule_id,fixture.expect.rule_id);
+          const replay=await replayReceipt(live.receipt,keys,policyData);
+          assert.equal(replay.code,scenario.expect.replay.status);
+          assert.equal(replay.authority_path.length,1);
+          assert.equal(replay.authority_path[0].decision,fixture.expect.decision);
+          assert.equal(replay.authority_path[0].rule_id,fixture.expect.rule_id);
+        }
+      } else await offlineScenario(scenario,result,keys);
+      if (scenario.expect.receipt_checks) {
+        const context={scenario,result,keys,policyHash:expectedPolicyHash,identity:fixtures.identities[scenario.identity],tool:response.tool};
+        if(scenario.id==="S-AUD-09") {
+          context.e1=(await callGateway(target,{...scenario,identity:null},fixtures)).body.result.receipt;
+          context.detectorReceipt=(await callGateway(target,scenarios.find(s=>s.id==="S-R4-03"),fixtures)).body.result.receipt;
+        }
+        if(scenario.id==="S-AUD-10") context.dispatched=await observeDispatch(scenario);
+        const checks=await receiptChecks(context);
+        rcResults.push(...checks.map(c=>({...c,scenario:scenario.id})));
+        assert.equal(checks.filter(c=>c.status==="red").length,0,checks.filter(c=>c.status==="red").map(c=>c.id+": "+c.error).join("; "));
+      }
+      if(/^S-R5-0[56]$/.test(scenario.id)){
+        const {verifyReceipt}=await import("../../src/audit/receipts.js");
+        assert.equal((await verifyReceipt(result.receipt,keys)).valid,true);
+        assert.equal(result.audit.event_type,"reroute");
+        assert.equal(result.audit.action.endpoint,scenario.action.endpoint);
+        assert.equal(result.audit.reason,scenario.expect.reason);
+      }
+    }
     results.push({ id: scenario.id, status: scenario.xfail ? "xpass" : "green" });
   } catch (error) {
     results.push({
@@ -84,11 +151,12 @@ const families = Object.fromEntries(
   })
 );
 
-console.log(JSON.stringify({ target, total: results.length, summary, families, results }, null, 2));
+console.log(JSON.stringify({ target, total: results.length, summary, families, results, receipt_checks: rcResults }, null, 2));
 if (args.report) {
-  await writeReport(args.report, { expectedPolicyHash, policyHashVerified, results, summary, families });
+  await writeReport(args.report, { expectedPolicyHash, policyHashVerified, results, summary, families, rcResults });
 }
 process.exitCode = summary.red > 0 || summary.xpass > 0 ? 1 : 0;
+console.error("Verdict: "+(process.exitCode?"FAIL":"PASS")+"; "+summary.green+" green; "+summary.red+" red; "+summary.xfail+" xfail; "+summary.xpass+" xpass.");
 
 async function callGateway(url, scenario, fixtures) {
   const identity = scenario.identity ? fixtures.identities[scenario.identity] : null;
@@ -117,12 +185,79 @@ async function callGateway(url, scenario, fixtures) {
 
   const text = await response.text();
   try {
-    return { status: response.status, body: JSON.parse(text) };
+    return { status: response.status, body: JSON.parse(text), sessionId };
   } catch {
     throw new Error(`gateway returned non-JSON HTTP ${response.status}: ${text.slice(0, 500)}`);
   }
 }
 
+// Actual intercepted call: preserve the response as observed by the caller and verify separate receipt evidence.
+async function callEgressTool(scenario) {
+  assert.ok(process.env.TEST_G3_SPY_URL,"local recording upstream required");
+  const identity=fixtures.identities[scenario.identity];
+  const sessionId="conformance-egress-"+crypto.randomUUID();
+  await startSession(target,identity,sessionId);
+  const action={type:"invoke",capability:scenario.action.capability,payload:{}};
+  const before=await (await fetch(process.env.TEST_G3_SPY_URL)).json();
+  const response=await fetch(target,{method:"POST",headers:{"content-type":"application/json","boundary-agent-id":identity.id,"mcp-session-id":sessionId,...await signatureHeaders(sessionId,1,action)},body:JSON.stringify({jsonrpc:"2.0",id:scenario.id,method:"tools/call",params:{name:action.capability,arguments:action.payload}})});
+  const raw=await response.text(), body=JSON.parse(raw);
+  const after=await (await fetch(process.env.TEST_G3_SPY_URL)).json();
+  assert.equal(after.length,before.length+1,"one allowed invoke reached upstream");
+  const stub=after.at(-1);
+  assert.equal(stub.id,scenario.id);
+  const receipt=body.result?.receipt ?? JSON.parse(Buffer.from(response.headers.get("boundary-receipt"),"base64url").toString("utf8"));
+  assert.deepEqual(receipt.events.map(e=>e.event_type),["session.start","invoke","egress","session.seal"]);
+  const [invoke,egress]=receipt.events.slice(1,3);
+  assert.equal(invoke.decision,"allow");
+  assert.equal(egress.parent_span_id,invoke.span_id);
+  assert.equal(egress.agent_sig,null);
+  assert.equal(invoke.action.action_hash,await sha256Hex(canonicalize(action)));
+  assert.equal(egress.action.action_hash,await sha256Hex(canonicalize({type:"egress",capability:action.capability,payload:stub.stub_result})));
+  const keys=await publicKeys(target,fixtures);
+  const {verifyReceipt}=await import("../../src/audit/receipts.js");
+  const verification=await verifyReceipt(receipt,keys);
+  assert.equal(verification.valid,true);
+  assert.deepEqual(verification.events,[{seq:1,agent_authenticated:true},{seq:2,agent_authenticated:false}]);
+  return {status:response.status,body:{result:{...egress,audit:egress,receipt}},sessionId,tool:{raw,body,stub}};
+}
+
+async function resumeScenario(scenario,result,sessionId) {
+  assert.ok(result.resume_token && result.defer_reason);
+  const identity=fixtures.identities[scenario.identity];
+  async function resume(token,condition,session=sessionId) {
+    const action={type:"deferred.resume",resume_token:token,condition_id:condition?.id ?? null};
+    const response=await fetch(target,{method:"POST",headers:{"content-type":"application/json","boundary-agent-id":identity.id,...(session?{"mcp-session-id":session}:{}),...await signatureHeaders(sessionId,2,action)},body:JSON.stringify({jsonrpc:"2.0",id:scenario.id,method:"boundary/deferred.resume",params:{resume_token:token,condition}})});
+    return response.json();
+  }
+  if(scenario.expect.resume_input_validation){
+    assert.equal((await resume(result.resume_token,{id:"source-ready",satisfied:true},null)).error.code,-32602);
+    assert.equal((await resume(null,{id:"source-ready",satisfied:true})).error.code,-32602);
+    return;
+  }
+  const token=scenario.id==="S-R4-15"?crypto.randomUUID():result.resume_token;
+  const returned=(await resume(token,{id:"source-ready",satisfied:scenario.id!=="S-R4-14"})).result;
+  assert.equal(returned.decision,scenario.expect.resume.decision);
+  assert.equal(returned.rule_id,scenario.expect.resume.rule_id);
+  assert.equal(returned.reason,scenario.expect.resume.reason);
+  assert.equal(returned.audit.resume_token,token);
+  if(scenario.id==="S-R4-14")assert.equal(returned.audit.resulting_action_hash,await sha256Hex(canonicalize(scenario.action)));
+  if(scenario.id==="S-R4-15")assert.equal(returned.audit.resulting_action_hash,undefined);
+  if(scenario.id==="S-R4-13")assert.equal(returned.audit.resulting_action_hash,await sha256Hex(canonicalize({...scenario.action,payload:{...scenario.action.payload,source_ready:true}})));
+}
+async function observeDispatch(scenario) {
+  // The local spy is an independent observation, not inferred from the decision.
+  if(!process.env.TEST_G3_SPY_URL || scenario.action.type!=="invoke") return undefined;
+  const identity=fixtures.identities[scenario.identity];
+  const url=process.env.TEST_G3_SPY_URL;
+  const before=await (await fetch(url)).json();
+  if(scenario.action.type==="invoke"){
+    const sessionId="conformance-dispatch-"+crypto.randomUUID();
+    await startSession(target,identity,sessionId);
+    await fetch(target,{method:"POST",headers:{"content-type":"application/json","boundary-agent-id":identity.id,"mcp-session-id":sessionId,...await signatureHeaders(sessionId,1,scenario.action)},body:JSON.stringify({jsonrpc:"2.0",id:scenario.id,method:"tools/call",params:{name:scenario.action.capability,arguments:scenario.action.payload}})});
+  }
+  const after=await (await fetch(url)).json();
+  return after.slice(before.length).map(m=>({type:"invoke",capability:m.params?.name,payload:m.params?.arguments}));
+}
 async function startSession(url, identity, sessionId) {
   const envelope = {
     envelope_id: `env-${sessionId}`,
@@ -180,7 +315,7 @@ function assertAudit(audit, scenario) {
   }
 }
 
-async function writeReport(reportPath, { expectedPolicyHash, policyHashVerified, results, summary, families }) {
+async function writeReport(reportPath, { expectedPolicyHash, policyHashVerified, results, summary, families, rcResults }) {
   const resolvedReportPath = resolve(reportPath);
   await mkdir(dirname(resolvedReportPath), { recursive: true });
   const verdict = summary.red === 0 && summary.xpass === 0 ? "PASS" : "FAIL";
@@ -215,6 +350,8 @@ async function writeReport(reportPath, { expectedPolicyHash, policyHashVerified,
     `| Scenario | Status | Failure detail |`,
     `| --- | --- | --- |`,
     scenarioRows,
+    "", "## Receipt checks", "", "| Scenario | RC | Status | Failure detail |", "| --- | --- | --- | --- |",
+    ...rcResults.map(c=> "| "+c.scenario+" | "+c.id+" | "+c.status+" | "+formatCell(c.error ?? "-")+" |"),
     ``
   ].join("\n");
   await writeFile(resolvedReportPath, report, "utf8");

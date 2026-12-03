@@ -52,8 +52,8 @@ npm run test:server-discover
 
 | Suite | Coverage | Local execution |
 | --- | --- | --- |
-| `test:conformance` | 25 scenarios: 23 policy (R1–R5), 2 audit | Local Worker |
-| `test:interception` | 9 assertions for discovery and invocation interception | Local Worker and local spy upstream |
+| `test:conformance` | 60 scenarios: 49 policy (R1–R5), 11 audit | Local Worker |
+| `test:interception` | 56 assertions for discovery, invocation and response interception | Local Worker and local spy upstream |
 | `test:receipts` | 10 assertions for chained receipts and public-key verification | Node-only |
 | `test:intent-envelope` | 28 assertions for frozen declared-intent envelopes | Local Worker |
 | `test:r4` | 14 assertions for MODIFY and DEFER outcomes | Local Worker and local spy upstream |
@@ -61,9 +61,17 @@ npm run test:server-discover
 | `test:r8` | 10 assertions for OpenTelemetry export | Node-only with a local collector |
 | `test:server-discover` | 15 assertions for locally-answered, policy-filtered discovery | Local Worker and local spy upstream |
 
+## Version 2.0.0: breaking changes
+
+- `step_up` replaces `approve` as the R1–R5 approval decision (ContextBoundary policy spec v0.6.0). Policy source may still say `approve`; the compiler normalises it, and the policy hash is unchanged.
+- A `default_decision: step_up` policy holds unmatched actions for approval by `metadata.default_approver_role`.
+- `tools/call` responses, results and errors alike, are classified under R4 before release. A denied response returns the decision and no upstream content. Streamed responses are denied (see Current limitations).
+- A `tools/call` receipt chains the invoke and the response classification in one sealed chain. When the response is released, the receipt is in the `boundary-receipt` header (base64url JSON).
+- Resuming your own deferred action with an unmet condition is denied `resume_condition_unmet`; a missing or foreign record stays `deferred_record_unavailable`.
+
 ## Mediation boundary
 
-- `tools/call` is evaluated before forwarding; only an `allow` decision is proxied upstream.
+- `tools/call` is evaluated before forwarding; only an `allow` decision is proxied upstream. The upstream response is then classified under R4 (policy-bound endpoint ceiling, capability floor, detectors) before it is released; only an `allow` or `modify` decision releases it.
 - `tools/list` is evaluated; a non-ALLOW result returns an empty list, and an allowed upstream list is filtered to permitted capabilities and envelope scope.
 - All other MCP methods are proxied to `UPSTREAM_MCP_URL`, with `boundary-*` identity and signature headers stripped before forwarding.
 
@@ -83,6 +91,7 @@ See [`audit/verify-receipt.mjs`](audit/verify-receipt.mjs) and the runnable [AMS
 
 ## Current limitations
 
+- Response classification parses a single JSON-RPC response. A streamed (`text/event-stream`) upstream response is denied as unclassifiable; buffering and classifying streamed responses is planned.
 - This is a self-hosted reference implementation, not a hosted service; it is not deployed.
 - Independent conformance review has not been undertaken.
 - The gateway governs what passes through it. Agents that do not speak MCP, direct API calls that bypass the gateway, and side channels are outside its control. It is a control point, not a network perimeter.

@@ -83,6 +83,10 @@ function validatePolicy(value) {
   for (const key of ["tiers", "egress_tiers", "egress_detectors", "identities", "capabilities", "endpoints", "audit"]) {
     if (value?.[key] === undefined) throw new Error(`Policy is missing ${key}`);
   }
+  if (!["deny", "step_up", "approve"].includes(value.metadata?.default_decision)) throw new Error("Invalid default_decision");
+  if (value.metadata.default_decision === "approve") value.metadata.default_decision = "step_up";
+  if (value.metadata.default_decision === "step_up" && (typeof value.metadata.default_approver_role !== "string" || !value.metadata.default_approver_role.trim()))
+    throw new Error("step_up default requires metadata.default_approver_role");
   const endpointIds = new Set(value.endpoints.map((endpoint) => endpoint.id));
   for (const identity of value.identities) {
     if (!identity.accountable_owner) throw new Error(`Identity ${identity.id} has no accountable_owner`);
