@@ -52,8 +52,8 @@ npm run test:server-discover
 
 | Suite | Coverage | Local execution |
 | --- | --- | --- |
-| `test:conformance` | 62 scenarios: 50 policy (R1–R5), 12 audit | Local Worker |
-| `test:interception` | 9 assertions for discovery and invocation interception | Local Worker and local spy upstream |
+| `test:conformance` | 60 scenarios: 49 policy (R1–R5), 11 audit | Local Worker |
+| `test:interception` | 32 assertions for discovery, invocation and response interception | Local Worker and local spy upstream |
 | `test:receipts` | 10 assertions for chained receipts and public-key verification | Node-only |
 | `test:intent-envelope` | 28 assertions for frozen declared-intent envelopes | Local Worker |
 | `test:r4` | 14 assertions for MODIFY and DEFER outcomes | Local Worker and local spy upstream |
