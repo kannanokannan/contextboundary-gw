@@ -57,7 +57,7 @@ try {
 
   const stepUpSession = await session(gateway, "stepup");
   const stepUp = await evaluate(gateway, stepUpSession, { type: "invoke", capability: "apply-change", payload: {} }, 1);
-  assert.equal(stepUp.decision, "approve", "S-R4-DEF-03 STEP_UP remains distinct from DEFER");
+  assert.equal(stepUp.decision, "step_up", "S-R4-DEF-03 STEP_UP remains distinct from DEFER");
   assert.equal(stepUp.resume_token, undefined, "STEP_UP has no defer token");
 
   console.log(JSON.stringify({ status: "green", assertions: 14, profile: "R4-five-decision-outcomes" }, null, 2));

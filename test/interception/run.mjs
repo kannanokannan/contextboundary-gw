@@ -52,7 +52,7 @@ try {
   const stepUpSession = `intercept-${crypto.randomUUID()}`;
   await startSession(gateway, stepUpSession);
   const stepUp = await call(gateway, "agent:run-l1", "tools/call", { name: "apply-change", arguments: {} }, stepUpSession, await signedHeaders(r6, { sessionId: stepUpSession, seq: 1, action: { type: "invoke", capability: "apply-change", payload: {} } }));
-  assert.equal(stepUp.result.decision, "approve", "STEP_UP must be returned to the caller");
+  assert.equal(stepUp.result.decision, "step_up", "STEP_UP must be returned to the caller");
   assert.equal(calls.length, 1, "STEP_UP must not reach the spy");
 
   const deniedSession = `intercept-${crypto.randomUUID()}`;
