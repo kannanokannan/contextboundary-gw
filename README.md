@@ -61,9 +61,17 @@ npm run test:server-discover
 | `test:r8` | 10 assertions for OpenTelemetry export | Node-only with a local collector |
 | `test:server-discover` | 15 assertions for locally-answered, policy-filtered discovery | Local Worker and local spy upstream |
 
+## Version 2.0.0: breaking changes
+
+- `step_up` replaces `approve` as the R1–R5 approval decision (ContextBoundary policy spec v0.6.0). Policy source may still say `approve`; the compiler normalises it, and the policy hash is unchanged.
+- A `default_decision: step_up` policy holds unmatched actions for approval by `metadata.default_approver_role`.
+- `tools/call` responses, results and errors alike, are classified under R4 before release. A denied response returns the decision and no upstream content. Streamed responses are denied (see Current limitations).
+- A `tools/call` receipt chains the invoke and the response classification in one sealed chain. When the response is released, the receipt is in the `boundary-receipt` header (base64url JSON).
+- Resuming your own deferred action with an unmet condition is denied `resume_condition_unmet`; a missing or foreign record stays `deferred_record_unavailable`.
+
 ## Mediation boundary
 
-- `tools/call` is evaluated before forwarding; only an `allow` decision is proxied upstream.
+- `tools/call` is evaluated before forwarding; only an `allow` decision is proxied upstream. The upstream response is then classified under R4 (policy-bound endpoint ceiling, capability floor, detectors) before it is released; only an `allow` or `modify` decision releases it.
 - `tools/list` is evaluated; a non-ALLOW result returns an empty list, and an allowed upstream list is filtered to permitted capabilities and envelope scope.
 - All other MCP methods are proxied to `UPSTREAM_MCP_URL`, with `boundary-*` identity and signature headers stripped before forwarding.
 
