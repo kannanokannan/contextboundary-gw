@@ -219,17 +219,54 @@ async function handleToolCall(message, headers, env, ctx) {
     capability,
     payload: message.params?.arguments ?? {}
   };
-  const { result, audit, executionAction } = await evaluateAndAudit(identityId, action, env, headers.get("mcp-session-id") ?? undefined, headers, ctx);
-  if (result.decision !== "allow") {
-    return jsonRpcResult(message.id ?? null, { ...result, audit });
+  const sessionId = headers.get("mcp-session-id") ?? undefined;
+  const invoke = await evaluateAndAudit(identityId, action, env, sessionId, headers, ctx);
+  if (invoke.result.decision !== "allow") {
+    return jsonRpcResult(message.id ?? null, { ...invoke.result, audit: invoke.audit, receipt: invoke.receipt });
   }
 
-  const forwarded = executionAction ?? action;
-  return proxyMcpRequest(new Request("https://gateway.invalid/mcp", {
+  const forwarded = invoke.executionAction ?? action;
+  const upstream = await proxyMcpRequest(new Request("https://gateway.invalid/mcp", {
     method: "POST",
     headers,
     body: JSON.stringify({ ...message, params: { ...message.params, name: forwarded.capability, arguments: forwarded.payload ?? {} } })
   }), env);
+  let upstreamMessage;
+  try {
+    upstreamMessage = await upstream.clone().json();
+  } catch {
+    // Unparseable upstream bytes are never returned or recorded.
+  }
+  const validRecord = upstreamMessage && typeof upstreamMessage === "object" && !Array.isArray(upstreamMessage)
+    && upstreamMessage.jsonrpc === "2.0" && upstreamMessage.id === message.id;
+  if (validRecord && Object.hasOwn(upstreamMessage, "error") && !Object.hasOwn(upstreamMessage, "result")) return upstream;
+
+  const validResult = validRecord && Object.hasOwn(upstreamMessage, "result") && !Object.hasOwn(upstreamMessage, "error")
+    && Object.keys(upstreamMessage).every(key => ["jsonrpc", "id", "result"].includes(key));
+  const identity = identityRecord(identityId);
+  const egressAction = { type: "egress", capability, payload: validResult ? upstreamMessage.result : null };
+  let egress;
+  if (!validResult) {
+    // Treat malformed or ambiguous upstream content as unclassifiable (Tier I); deny regardless of ceiling.
+    const detector = policyData.egress_detectors.find(d => d.min_tier === "I");
+    egress = {
+      result: { decision: "deny", rule_id: "R4", reason: "egress_violation", obligations: [], obligation: null,
+        effective_tier: identity?.autonomy_tier ?? null, egress_tier_seen: "I", detector_id: detector?.id ?? null },
+      executionAction: egressAction, envelopeContext: invoke.envelopeContext, r4Context: null
+    };
+  } else {
+    const sessionContext = await readIntentSession(env, sessionId);
+    egress = sessionContext.ok
+      ? await evaluateAuthorizedAction(identityId, identity, egressAction, env, sessionId, sessionContext)
+      : { result: closedEnvelopeResult(identity, sessionContext.reason ?? "no_envelope"), executionAction: egressAction, envelopeContext: null, r4Context: null };
+  }
+  const receipt = await createReceipt(identity, egressAction, egress.result, await policyArtifactHash(policyData), env, sessionId, egress.envelopeContext, null, egress.r4Context);
+  const audit = receipt.events[1];
+  emitAudit(env, audit, receipt, ctx);
+  if (egress.result.decision === "allow") return upstream;
+  if (egress.result.decision === "modify") return jsonRpcResult(message.id ?? null, egress.executionAction.payload);
+  return jsonRpcResult(message.id ?? null, { ...egress.result, audit, receipt });
+
 }
 
 async function handleToolList(message, headers, request, env, ctx) {
@@ -329,43 +366,7 @@ async function evaluateAndAudit(identityId, action, env, sessionId, headers, ctx
   } else if (sessionId && !sessionContext?.ok) {
     result = closedEnvelopeResult(identity, sessionContext?.reason ?? "no_envelope");
   } else {
-    const baseResult = await evaluateBoundary(identityId, action, sessionContext ?? {});
-    if (sessionId) {
-      const capability = capabilityRecord(action.capability);
-      const preview = evaluateIntentEnvelope({ envelope: sessionContext.envelope, priorActionTrace: sessionContext.prior_action_trace, action, baseResult, capability }).result;
-      let decided = null;
-      if (preview.decision === "deny") {
-        for (const transform of declaredTransforms(preview)) {
-          const transformed = await applyDeclaredTransform(action, transform);
-          if (!transformed) continue;
-          const transformedBase = await evaluateBoundary(identityId, transformed.action, sessionContext);
-          const candidate = await intentSession(env, sessionId).decide({ action: transformed.action, baseResult: transformedBase, capability: capabilityRecord(transformed.action.capability) });
-          if (candidate.ok && candidate.result.decision === "allow") {
-            decided = candidate;
-            executionAction = transformed.action;
-            r4Context = transformed;
-            result = { ...candidate.result, decision: "modify", rule_id: "R4", reason: "transform_applied", transform_id: transformed.transform_id, original_action_hash: transformed.original_action_hash, resulting_action_hash: transformed.resulting_action_hash };
-            break;
-          }
-        }
-      }
-      if (!decided && preview.decision === "allow" && deferredCondition(action)) {
-        decided = await intentSession(env, sessionId).defer({ action, baseResult, capability, identityId, deferRule: deferredCondition(action) });
-        if (decided.ok) {
-          result = decided.result;
-          r4Context = { resume_token: result.resume_token, defer_reason: result.defer_reason };
-        }
-      }
-      if (!decided) decided = await intentSession(env, sessionId).decide({ action, baseResult, capability });
-      if (!decided.ok) result = closedEnvelopeResult(identity, decided.reason);
-      else if (!result) result = decided.result;
-      if (decided.ok) {
-        envelopeContext = decided;
-        result = { ...result, session_trace: decided.prior_action_trace, envelope_drift_review: decided.envelope_drift_review };
-      }
-    } else {
-      result = baseResult;
-    }
+    ({ result, envelopeContext, executionAction, r4Context } = await evaluateAuthorizedAction(identityId, identity, action, env, sessionId, sessionContext));
   }
   const policyHash = await policyArtifactHash(policyData);
   const auditChain = result.audit_steps
@@ -376,6 +377,51 @@ async function evaluateAndAudit(identityId, action, env, sessionId, headers, ctx
 
   for (const record of auditChain ?? [audit]) emitAudit(env, record, receipt, ctx);
   return { result, audit, auditChain, receipt, envelopeContext, executionAction };
+}
+
+async function evaluateAuthorizedAction(identityId, identity, action, env, sessionId, sessionContext) {
+  let result;
+  let envelopeContext = null;
+  let executionAction = action;
+  let r4Context = null;
+  const baseResult = await evaluateBoundary(identityId, action, sessionContext ?? {});
+  if (sessionId) {
+    const capability = capabilityRecord(action.capability);
+    const preview = evaluateIntentEnvelope({ envelope: sessionContext.envelope, priorActionTrace: sessionContext.prior_action_trace, action, baseResult, capability }).result;
+    let decided = null;
+    if (preview.decision === "deny") {
+      for (const transform of declaredTransforms(preview)) {
+        const transformed = await applyDeclaredTransform(action, transform);
+        if (!transformed) continue;
+        const transformedBase = await evaluateBoundary(identityId, transformed.action, sessionContext);
+        const candidate = await intentSession(env, sessionId).decide({ action: transformed.action, baseResult: transformedBase, capability: capabilityRecord(transformed.action.capability) });
+        if (candidate.ok && candidate.result.decision === "allow") {
+          decided = candidate;
+          executionAction = transformed.action;
+          r4Context = transformed;
+          result = { ...candidate.result, decision: "modify", rule_id: "R4", reason: "transform_applied", transform_id: transformed.transform_id, original_action_hash: transformed.original_action_hash, resulting_action_hash: transformed.resulting_action_hash };
+          break;
+        }
+      }
+    }
+    if (!decided && preview.decision === "allow" && deferredCondition(action)) {
+      decided = await intentSession(env, sessionId).defer({ action, baseResult, capability, identityId, deferRule: deferredCondition(action) });
+      if (decided.ok) {
+        result = decided.result;
+        r4Context = { resume_token: result.resume_token, defer_reason: result.defer_reason };
+      }
+    }
+    if (!decided) decided = await intentSession(env, sessionId).decide({ action, baseResult, capability });
+    if (!decided.ok) result = closedEnvelopeResult(identity, decided.reason);
+    else if (!result) result = decided.result;
+    if (decided.ok) {
+      envelopeContext = decided;
+      result = { ...result, session_trace: decided.prior_action_trace, envelope_drift_review: decided.envelope_drift_review };
+    }
+  } else {
+    result = baseResult;
+  }
+  return { result, envelopeContext, executionAction, r4Context };
 }
 
 async function createReceipt(identity, action, result, policyHash, env, sessionId, envelopeContext = null, agentAuth = null, r4Context = null) {
