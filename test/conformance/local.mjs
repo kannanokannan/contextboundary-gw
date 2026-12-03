@@ -15,7 +15,18 @@ if (!testSealKey) throw new Error("TEST_AUDIT_SEAL_KEY is required for the local
 const ownerBootstrapKey = process.env.TEST_INTENT_ENVELOPE_BOOTSTRAP_KEY;
 if (!ownerBootstrapKey) throw new Error("TEST_INTENT_ENVELOPE_BOOTSTRAP_KEY is required for the local conformance test");
 const r6 = await createEphemeralR6Fixtures();
+const calls = [];
+const spy = createServer(async (request,response)=>{
+  response.setHeader("content-type","application/json");
+  if(request.method==="GET"){response.end(JSON.stringify(calls));return;}
+  const chunks=[];for await(const chunk of request)chunks.push(chunk);
+  calls.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+  response.end(JSON.stringify({jsonrpc:"2.0",id:"spy",result:{reached_upstream:true}}));
+});
+spy.listen(0,"127.0.0.1"); await once(spy,"listening");
+const spyUrl="http://127.0.0.1:"+spy.address().port+"/mcp";
 const workerArgs = [wrangler, "dev", "--local", "--port", String(port), "--compatibility-date", "2026-07-02", "--var", `INTENT_ENVELOPE_BOOTSTRAP_KEY:${ownerBootstrapKey}`];
+workerArgs.push("--var", "UPSTREAM_MCP_URL:"+spyUrl);
 for (const value of workerR6Vars(r6)) workerArgs.push("--var", value);
 const worker = spawn(process.execPath, workerArgs, {
   cwd: repoRoot,
@@ -31,7 +42,7 @@ try {
   const suite = spawn(process.execPath, [resolve(__dirname, "run.mjs"), "--target", target, ...process.argv.slice(2)], {
     cwd: repoRoot,
     stdio: "inherit",
-    env: { ...process.env, TEST_R6_AGENT_PRIVATE_JWK: JSON.stringify(r6.agent.private_jwk), TEST_R6_AGENT_KEY_ID: r6.keyId, TEST_R6_OWNER_BOOTSTRAP_KEY: ownerBootstrapKey }
+    env: { ...process.env, TEST_R6_AGENT_PRIVATE_JWK: JSON.stringify(r6.agent.private_jwk), TEST_R6_AGENT_KEY_ID: r6.keyId, TEST_R6_OWNER_BOOTSTRAP_KEY: ownerBootstrapKey, TEST_G3_GATEWAY_PRIVATE_JWK: JSON.stringify(r6.gateway.private_jwk), TEST_G3_SPY_URL:spyUrl }
   });
   const [code] = await once(suite, "exit");
   process.exitCode = code ?? 1;
@@ -40,6 +51,7 @@ try {
   worker.stdout.destroy();
   worker.stderr.destroy();
   worker.unref();
+  await new Promise(resolveClose=>spy.close(resolveClose));
 }
 
 async function waitForGateway(target, child) {
