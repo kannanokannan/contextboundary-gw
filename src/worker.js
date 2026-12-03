@@ -240,18 +240,17 @@ async function handleToolCall(message, headers, env, ctx) {
   }
   const validRecord = upstreamMessage && typeof upstreamMessage === "object" && !Array.isArray(upstreamMessage)
     && upstreamMessage.jsonrpc === "2.0" && upstreamMessage.id === message.id;
-  if (validRecord && Object.hasOwn(upstreamMessage, "error") && !Object.hasOwn(upstreamMessage, "result")
-    && Object.keys(upstreamMessage).every(key => ["jsonrpc", "id", "error"].includes(key))) {
-    emitAudit(env, invoke.audit, invoke.receipt, ctx);
-    return withReceipt(upstream, invoke.receipt);
-  }
-
+  const validError = validRecord && Object.hasOwn(upstreamMessage, "error") && !Object.hasOwn(upstreamMessage, "result")
+    && Object.keys(upstreamMessage).every(key => ["jsonrpc", "id", "error"].includes(key))
+    && upstreamMessage.error && typeof upstreamMessage.error === "object" && !Array.isArray(upstreamMessage.error)
+    && Number.isInteger(upstreamMessage.error.code) && typeof upstreamMessage.error.message === "string";
   const validResult = validRecord && Object.hasOwn(upstreamMessage, "result") && !Object.hasOwn(upstreamMessage, "error")
     && Object.keys(upstreamMessage).every(key => ["jsonrpc", "id", "result"].includes(key));
+  const responseField = validError ? "error" : validResult ? "result" : null;
   const identity = identityRecord(identityId);
-  const egressAction = { type: "egress", capability, payload: validResult ? upstreamMessage.result : null };
+  const egressAction = { type: "egress", capability, payload: responseField ? upstreamMessage[responseField] : null };
   let egress;
-  if (!validResult) {
+  if (!responseField) {
     // Treat malformed or ambiguous upstream content as unclassifiable (Tier I); deny regardless of ceiling.
     const detector = policyData.egress_detectors.find(d => d.min_tier === "I");
     egress = {
@@ -260,10 +259,9 @@ async function handleToolCall(message, headers, env, ctx) {
       executionAction: egressAction, envelopeContext: invoke.envelopeContext, r4Context: null
     };
   } else {
-    const sessionContext = await readIntentSession(env, sessionId);
-    egress = sessionContext.ok
-      ? await evaluateAuthorizedAction(identityId, identity, egressAction, env, sessionId, sessionContext)
-      : { result: closedEnvelopeResult(identity, sessionContext.reason ?? "no_envelope"), executionAction: egressAction, envelopeContext: null, r4Context: null };
+    // The invoke's frozen envelope is already authenticated. Its derived response does not
+    // consume another action, append trace state, or initiate a deferred action.
+    egress = await evaluateDerivedEgress(identityId, egressAction, invoke.envelopeContext);
   }
   const receipt = await createReceipt(identity, action, invoke.result, await policyArtifactHash(policyData), env, sessionId,
     invoke.envelopeContext, invoke.agentAuth, invoke.r4Context, { action: egressAction, result: egress.result, r4Context: egress.r4Context });
@@ -271,8 +269,42 @@ async function handleToolCall(message, headers, env, ctx) {
   emitAudit(env, receipt.events[1], null, ctx);
   emitAudit(env, audit, receipt, ctx);
   if (egress.result.decision === "allow") return withReceipt(upstream, receipt);
-  if (egress.result.decision === "modify") return withReceipt(jsonRpcResult(message.id ?? null, egress.executionAction.payload), receipt);
+  if (egress.result.decision === "modify")
+    return withReceipt(jsonResponse({ jsonrpc: "2.0", id: message.id ?? null, [responseField]: egress.executionAction.payload }), receipt);
   return jsonRpcResult(message.id ?? null, { ...egress.result, audit, receipt });
+}
+
+// Derived egress is a distinct decision over the response, but not an additional agent action.
+// Reuse base R4 and the existing envelope egress-tier semantics, without session mutation.
+async function evaluateDerivedEgress(identityId, action, envelopeContext) {
+  const envelope = envelopeContext?.envelope;
+  async function classify(candidate) {
+    const base = await evaluateBoundary(identityId, candidate, envelopeContext ?? {});
+    if (base.decision !== "allow")
+      return { ...base, decision: "deny", in_envelope: false, envelope_failing_dimension: "base_policy" };
+    const ceiling = envelope?.authorized?.egress_tier_ceiling;
+    const protection = policyData.egress_protection;
+    const permitted = typeof ceiling === "string" && Object.hasOwn(protection, ceiling)
+      && Object.hasOwn(protection, base.egress_tier_seen) && protection[base.egress_tier_seen] >= protection[ceiling];
+    if (!permitted)
+      return { ...base, decision: "deny", rule_id: "R3", reason: "envelope_violation:egress",
+        obligations: [], obligation: null, in_envelope: false, envelope_failing_dimension: "egress" };
+    return { ...base, in_envelope: true, envelope_failing_dimension: null };
+  }
+  const result = await classify(action);
+  if (result.decision === "deny" && envelope) {
+    for (const transform of declaredTransforms(result)) {
+      const transformed = await applyDeclaredTransform(action, transform);
+      if (!transformed) continue;
+      const candidate = await classify(transformed.action);
+      if (candidate.decision === "allow")
+        return { result: { ...candidate, decision: "modify", rule_id: "R4", reason: "transform_applied",
+          transform_id: transformed.transform_id, original_action_hash: transformed.original_action_hash,
+          resulting_action_hash: transformed.resulting_action_hash },
+          executionAction: transformed.action, envelopeContext, r4Context: transformed };
+    }
+  }
+  return { result, executionAction: action, envelopeContext, r4Context: null };
 }
 
 async function handleToolList(message, headers, request, env, ctx) {
