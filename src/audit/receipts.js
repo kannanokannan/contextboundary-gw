@@ -6,7 +6,7 @@ import { replayDecision, authorityPath } from "./replay.js";
 
 const GENESIS_PREFIX = "cb-audit-genesis";
 
-export async function createSealedReceipt({ sessionId = crypto.randomUUID(), identity, action, result, policyHash, retention, gatewayKey, envelopeContext = null, agentAuth = null, r4Context = null }) {
+export async function createSealedReceipt({ sessionId = crypto.randomUUID(), identity, action, result, policyHash, retention, gatewayKey, envelopeContext = null, agentAuth = null, r4Context = null, derivedEgress = null }) {
   if (!gatewayKey) throw new Error("GATEWAY_ED25519_PRIVATE_JWK is required to issue an R6 receipt");
   const timestamp = new Date().toISOString();
   const sessionSpanId = crypto.randomUUID();
@@ -40,6 +40,24 @@ export async function createSealedReceipt({ sessionId = crypto.randomUUID(), ide
     ...(r4Context?.defer_reason ? { defer_reason: r4Context.defer_reason } : {})
   });
   const intermediate = [start, decision];
+  if (derivedEgress) {
+    if (action.type !== "invoke" || result.decision !== "allow" || !agentAuth?.ok
+      || derivedEgress.action.type !== "egress" || derivedEgress.action.capability !== action.capability)
+      throw new Error("Derived egress requires an authorized parent invoke");
+    const { action: egressAction, result: egressResult, r4Context: egressContext } = derivedEgress;
+    intermediate.push(await hashEvent({
+      ...base, timestamp: new Date().toISOString(), span_id: crypto.randomUUID(),
+      seq: intermediate.length, event_type: "egress", prev_hash: decision.event_hash, parent_span_id: decision.span_id,
+      action: await actionCommitment(egressAction), decision: egressResult.decision, rule_id: egressResult.rule_id, reason: egressResult.reason,
+      egress_tier_seen: egressResult.egress_tier_seen ?? null, detector_id: egressResult.detector_id ?? null, obligation: egressResult.obligation ?? null,
+      replay_inputs: replayInputs(egressAction, egressResult), in_envelope: egressResult.in_envelope === true,
+      envelope_failing_dimension: egressResult.envelope_failing_dimension ?? null,
+      agent_sig: null, agent_key_id: null, nonce: null, agent_timestamp: null, agent_seq: null,
+      ...(egressContext?.original_action_hash ? { original_action_hash: egressContext.original_action_hash } : {}),
+      ...(egressContext?.transform_id ? { transform_id: egressContext.transform_id } : {}),
+      ...(egressContext?.resulting_action_hash ? { resulting_action_hash: egressContext.resulting_action_hash } : {})
+    }));
+  }
   if (result.envelope_amendment_required) {
     intermediate.push(await hashEvent({
       ...base, span_id: crypto.randomUUID(), seq: intermediate.length, event_type: "envelope.amend", prev_hash: intermediate.at(-1).event_hash, parent_span_id: sessionSpanId,
@@ -85,6 +103,19 @@ export async function verifyReceipt(receipt, publicKeys) {
       if (event.decision !== "deny" || !["identity_unverified","replay_detected"].includes(event.reason) || event.agent_sig != null)
         return invalid("agent_sig_invalid", "E1 must be a pre-rule denial without agent signature");
       verifiedEvents.push({seq:event.seq,agent_authenticated:false});
+    } else if (requiresAgentSignature(event) && event.event_type === "egress" && event.agent_sig == null) {
+      // A response classification is made by the gateway, not requested by the agent.
+      // Require the immediately preceding, authenticated, allowed invoke in this same request chain.
+      const parent = events[index - 1];
+      const parentVerified = verifiedEvents.some(e => e.seq === parent?.seq && e.agent_authenticated);
+      if (index !== 2 || events.length !== 4 || events[0]?.event_type !== "session.start" || !parentVerified
+        || parent?.event_type !== "invoke" || parent.action?.type !== "invoke" || parent.decision !== "allow"
+        || event.parent_span_id !== parent.span_id || event.agent_id !== parent.agent_id
+        || event.action?.type !== "egress" || event.action.capability !== parent.action.capability
+        || event.accountable_owner !== parent.accountable_owner || event.tier_in_force !== parent.tier_in_force
+        || [event.agent_key_id, event.nonce, event.agent_timestamp, event.agent_seq].some(value => value != null))
+        return invalid("agent_sig_invalid", "gateway-derived egress has no verified parent invoke");
+      verifiedEvents.push({ seq:event.seq, agent_authenticated:false });
     } else if (requiresAgentSignature(event)) {
       if (!event.agent_sig || !event.agent_key_id || !event.nonce || !Number.isInteger(event.agent_seq) || !event.agent_timestamp) return invalid("agent_sig_invalid", "decision event is missing agent signature evidence");
       if (seenNonces.has(event.nonce)) return invalid("replay_detected", "receipt reuses an agent nonce");

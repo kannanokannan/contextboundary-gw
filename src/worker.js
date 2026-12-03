@@ -9,7 +9,7 @@ import { createSealedReceipt, policyArtifactHash } from "./audit/receipts.js";
 import { canonicalize, hashIntentEnvelope, hmacSha256Hex, sha256Hex } from "./intent/canonical.js";
 import { evaluateIntentEnvelope } from "./intent/envelope.js";
 import { gatewayKeyMaterial } from "./identity/gateway-key.js";
-import { verifyAgentSignature } from "./identity/signatures.js";
+import { verifyAgentSignature, toBase64Url } from "./identity/signatures.js";
 import { applyDeclaredTransform, declaredTransforms, deferredCondition, resumeAction } from "./r4/transforms.js";
 import { exportOtlpReceipt } from "./r8/otel.js";
 export { IntentSession } from "./intent/session.js";
@@ -220,8 +220,9 @@ async function handleToolCall(message, headers, env, ctx) {
     payload: message.params?.arguments ?? {}
   };
   const sessionId = headers.get("mcp-session-id") ?? undefined;
-  const invoke = await evaluateAndAudit(identityId, action, env, sessionId, headers, ctx);
+  const invoke = await evaluateAndAudit(identityId, action, env, sessionId, headers, ctx, false);
   if (invoke.result.decision !== "allow") {
+    emitAudit(env, invoke.audit, invoke.receipt, ctx);
     return jsonRpcResult(message.id ?? null, { ...invoke.result, audit: invoke.audit, receipt: invoke.receipt });
   }
 
@@ -239,7 +240,11 @@ async function handleToolCall(message, headers, env, ctx) {
   }
   const validRecord = upstreamMessage && typeof upstreamMessage === "object" && !Array.isArray(upstreamMessage)
     && upstreamMessage.jsonrpc === "2.0" && upstreamMessage.id === message.id;
-  if (validRecord && Object.hasOwn(upstreamMessage, "error") && !Object.hasOwn(upstreamMessage, "result")) return upstream;
+  if (validRecord && Object.hasOwn(upstreamMessage, "error") && !Object.hasOwn(upstreamMessage, "result")
+    && Object.keys(upstreamMessage).every(key => ["jsonrpc", "id", "error"].includes(key))) {
+    emitAudit(env, invoke.audit, invoke.receipt, ctx);
+    return withReceipt(upstream, invoke.receipt);
+  }
 
   const validResult = validRecord && Object.hasOwn(upstreamMessage, "result") && !Object.hasOwn(upstreamMessage, "error")
     && Object.keys(upstreamMessage).every(key => ["jsonrpc", "id", "result"].includes(key));
@@ -260,13 +265,14 @@ async function handleToolCall(message, headers, env, ctx) {
       ? await evaluateAuthorizedAction(identityId, identity, egressAction, env, sessionId, sessionContext)
       : { result: closedEnvelopeResult(identity, sessionContext.reason ?? "no_envelope"), executionAction: egressAction, envelopeContext: null, r4Context: null };
   }
-  const receipt = await createReceipt(identity, egressAction, egress.result, await policyArtifactHash(policyData), env, sessionId, egress.envelopeContext, null, egress.r4Context);
-  const audit = receipt.events[1];
+  const receipt = await createReceipt(identity, action, invoke.result, await policyArtifactHash(policyData), env, sessionId,
+    invoke.envelopeContext, invoke.agentAuth, invoke.r4Context, { action: egressAction, result: egress.result, r4Context: egress.r4Context });
+  const audit = receipt.events[2];
+  emitAudit(env, receipt.events[1], null, ctx);
   emitAudit(env, audit, receipt, ctx);
-  if (egress.result.decision === "allow") return upstream;
-  if (egress.result.decision === "modify") return jsonRpcResult(message.id ?? null, egress.executionAction.payload);
+  if (egress.result.decision === "allow") return withReceipt(upstream, receipt);
+  if (egress.result.decision === "modify") return withReceipt(jsonRpcResult(message.id ?? null, egress.executionAction.payload), receipt);
   return jsonRpcResult(message.id ?? null, { ...egress.result, audit, receipt });
-
 }
 
 async function handleToolList(message, headers, request, env, ctx) {
@@ -353,7 +359,7 @@ async function authorizedDiscoveryCapabilities(headers, env) {
   });
 }
 
-async function evaluateAndAudit(identityId, action, env, sessionId, headers, ctx) {
+async function evaluateAndAudit(identityId, action, env, sessionId, headers, ctx, emit = true) {
   const identity = identityRecord(identityId);
   const agentAuth = await authenticateAgentAction(identity, action, headers, env, sessionId);
   const sessionContext = agentAuth.ok && sessionId ? await readIntentSession(env, sessionId) : null;
@@ -375,8 +381,8 @@ async function evaluateAndAudit(identityId, action, env, sessionId, headers, ctx
   const receipt = await createReceipt(identity, action, result, policyHash, env, sessionId, envelopeContext, agentAuth, r4Context);
   const audit = auditChain?.at(-1) ?? receipt.events[1];
 
-  for (const record of auditChain ?? [audit]) emitAudit(env, record, receipt, ctx);
-  return { result, audit, auditChain, receipt, envelopeContext, executionAction };
+  if (emit) for (const record of auditChain ?? [audit]) emitAudit(env, record, receipt, ctx);
+  return { result, audit, auditChain, receipt, envelopeContext, executionAction, agentAuth, r4Context };
 }
 
 async function evaluateAuthorizedAction(identityId, identity, action, env, sessionId, sessionContext) {
@@ -424,7 +430,7 @@ async function evaluateAuthorizedAction(identityId, identity, action, env, sessi
   return { result, envelopeContext, executionAction, r4Context };
 }
 
-async function createReceipt(identity, action, result, policyHash, env, sessionId, envelopeContext = null, agentAuth = null, r4Context = null) {
+async function createReceipt(identity, action, result, policyHash, env, sessionId, envelopeContext = null, agentAuth = null, r4Context = null, derivedEgress = null) {
   const days = Math.max(1, Number(env?.AUDIT_RETENTION_DAYS ?? 30));
   return createSealedReceipt({
     sessionId,
@@ -439,7 +445,8 @@ async function createReceipt(identity, action, result, policyHash, env, sessionI
     gatewayKey: gatewayKeyMaterial(env),
     envelopeContext,
     agentAuth,
-    r4Context
+    r4Context,
+    derivedEgress
   });
 }
 
@@ -545,6 +552,13 @@ function upstreamUrl(env) {
   return new URL(env?.UPSTREAM_MCP_URL || DEFAULT_UPSTREAM_MCP_URL);
 }
 
+// Preserve the upstream response bytes; deliver the privacy-safe receipt separately.
+function withReceipt(response, receipt) {
+  const headers = new Headers(response.headers);
+  headers.set("boundary-receipt", toBase64Url(new TextEncoder().encode(JSON.stringify(receipt))));
+  return withCors(new Response(response.body, { status: response.status, statusText: response.statusText, headers }));
+}
+
 function jsonResponse(body, init = {}) {
   return withCors(new Response(JSON.stringify(body, null, 2), {
     status: init.status ?? 200,
@@ -578,7 +592,7 @@ function withCors(response) {
   headers.set("access-control-allow-origin", "*");
   headers.set("access-control-allow-methods", "GET,POST,OPTIONS");
   headers.set("access-control-allow-headers", "authorization, boundary-agent-id, boundary-agent-key-id, boundary-agent-signature, boundary-agent-nonce, boundary-agent-timestamp, boundary-agent-seq, boundary-owner-proof, content-type, mcp-method, mcp-name, mcp-protocol-version, mcp-session-id");
-  headers.set("access-control-expose-headers", "mcp-protocol-version");
+  headers.set("access-control-expose-headers", "mcp-protocol-version, boundary-receipt");
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
