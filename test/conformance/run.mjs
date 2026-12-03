@@ -87,7 +87,6 @@ for (const scenario of scenarios) {
       const omitted = (await callGateway(target,alternate,fixtures)).body.result;
       for (const field of ["decision","rule_id","reason","egress_tier_seen","detector_id"]) assert.equal(omitted[field],result[field]);
     }
-    if (scenario.id === "S-R4-12") throw new Error("TODO(chanakya): clamp transform oracle requires a pure helper adapter");
     if (scenario.expect.verification || scenario.expect.replay || scenario.expect.receipt_checks || /^S-R5-0[56]$/.test(scenario.id)) {
       const keys = await publicKeys(target,fixtures);
       await offlineScenario(scenario,result,keys);
@@ -143,6 +142,7 @@ if (args.report) {
   await writeReport(args.report, { expectedPolicyHash, policyHashVerified, results, summary, families, rcResults });
 }
 process.exitCode = summary.red > 0 || summary.xpass > 0 ? 1 : 0;
+console.error("Verdict: "+(process.exitCode?"FAIL":"PASS")+"; "+summary.green+" green; "+summary.red+" red; "+summary.xfail+" xfail; "+summary.xpass+" xpass.");
 
 async function callGateway(url, scenario, fixtures) {
   const identity = scenario.identity ? fixtures.identities[scenario.identity] : null;
@@ -202,7 +202,7 @@ async function resumeScenario(scenario,result,sessionId) {
 }
 async function observeDispatch(scenario) {
   // The local spy is an independent observation, not inferred from the decision.
-  if(!process.env.TEST_G3_SPY_URL) return undefined;
+  if(!process.env.TEST_G3_SPY_URL || scenario.action.type!=="invoke") return undefined;
   const identity=fixtures.identities[scenario.identity];
   const url=process.env.TEST_G3_SPY_URL;
   const before=await (await fetch(url)).json();

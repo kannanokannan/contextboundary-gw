@@ -72,12 +72,13 @@ export const checks = {
   "RC-47": async c => {const bad=structuredClone(c.receipt);bad.events[1].agent_sig=null;eq((await receipts.verifyReceipt(bad,c.keys)).valid,false);},
   // TODO(chanakya): boundary/evaluate returns decisions, not an egress dispatch.
   // A local upstream spy can prove tools/call dispatch, not actual egress transmission.
-  "RC-52": c => eq(c.dispatched,[c.scenario.action]),
-  "RC-53": c => eq(c.dispatched,[]),
+  "RC-52": c => {assert.ok(Array.isArray(c.dispatched),"no observable egress dispatch boundary");eq(c.dispatched,[c.scenario.action]);},
+  "RC-53": c => {assert.ok(Array.isArray(c.dispatched),"no observable egress dispatch boundary");eq(c.dispatched,[]);},
   "RC-48": c => eq(c.last.obligation?.approval_required,true),
   "RC-49": c => eq(c.last.obligation?.approver_role,c.scenario.expect.obligation.approver_role),
   "RC-50": c => eq(c.last.obligation?.reason,c.last.reason),
   "RC-51": c => eq(c.last.obligation?.rule_id,c.last.rule_id),
+  // TODO(chanakya): ratify how the single signed aggregate session action binds independently authenticated step spans.
   "RC-54": c => eq(c.decisions.map(e=>e.event_type),["discover","invoke","egress"]),
   "RC-55": c => eq(c.decisions.length,3),
   "RC-56": c => eq(c.last.rule_id,"R4"),
@@ -121,7 +122,15 @@ export async function compileVariant(change, rejects=false) {
     for(const filename of ["scripts/compile-policy.mjs","policy/egress-detectors.json","src/policy/compile/boundary.rego"]) await copyFile(resolve(root,filename),resolve(folder,filename));
     const variant=parse(source); change(variant); await writeFile(resolve(folder,"policy/boundary-policy.yaml"),stringify(variant));
     try {execFileSync(process.execPath,[resolve(folder,"scripts/compile-policy.mjs")],{cwd:folder,stdio:"pipe"});}
-    catch(e) {if(rejects){assert.equal(e.status,1);return null;}throw e;}
+    catch(e) {
+      if(rejects){
+        assert.equal(e.status,1);
+        assert.match(String(e.stderr),/Invalid default_decision|step_up default requires|has no endpoint|references unknown endpoint|closed allowlist/);
+        await assert.rejects(readFile(resolve(folder,"src/policy/generated/policy.wasm")),{code:"ENOENT"});
+        return null;
+      }
+      throw e;
+    }
     assert.equal(rejects,false,"invalid fixture policy compiled successfully");
     const data=JSON.parse(await readFile(resolve(folder,"src/policy/generated/data.json"),"utf8"));
     const engine=await loadPolicy(await readFile(resolve(folder,"src/policy/generated/policy.wasm")));
@@ -132,6 +141,18 @@ export async function compileVariant(change, rejects=false) {
 
 const highTier=p=>p.capabilities.push({id:"internal-high-tier",source:"mcp:self",required_tier:"T3",discover_min_tier:"T2",egress_tier:"II",requires_approval:false});
 export async function variantScenario(s) {
+  if(s.id==="S-R4-12"){
+    const {applyDeclaredTransform}=await import("../../src/r4/transforms.js");
+    const transform={id:"clamp_tier",path:["payload_egress_tier"],ceiling:"I"};
+    const changed=await applyDeclaredTransform(s.action,transform);
+    const expected={...s.action,payload_egress_tier:"I"};
+    eq(changed.action,expected);
+    eq(changed.original_action_hash,await sha256Hex(canonicalize(s.action)));
+    eq(changed.resulting_action_hash,await sha256Hex(canonicalize(expected)));
+    eq(await applyDeclaredTransform(s.action,{...transform,ceiling:"II"}),null);
+    eq(await applyDeclaredTransform(s.action,{...transform,ceiling:"III"}),null);
+    return true;
+  }
   if(s.action.type==="compile_policy") {
     const changes = {"invalid-default-value":[p=>p.metadata.default_decision="allow"],"invalid-endpoint-binding":[p=>delete p.identities[0].endpoint,p=>p.identities[0].endpoint="",p=>p.identities[0].endpoint="undefined-fixture"],"unknown-transform":[p=>p.remediation.transforms[0].id="invalid-fixture-transform"]};
     for(const change of changes[s.action.variant]) await compileVariant(change,true);
@@ -141,7 +162,7 @@ export async function variantScenario(s) {
   const variants=s.id==="S-R3-08"?["step_up","approve"]:[s.id==="S-R3-07"?"step_up":"deny"];
   const hashes=[];
   for(const d of variants){
-    const {data,engine}=await compileVariant(p=>{p.metadata.default_decision=d;if(d!=="deny")p.metadata.default_approver_role="role:run-lead-apac";if(s.action.capability==="internal-high-tier")highTier(p);});
+    const {data,engine}=await compileVariant(p=>{p.metadata.default_decision=d;if(d!=="deny")p.metadata.default_approver_role="role:run-lead-apac";if(s.action.capability==="internal-high-tier")highTier(p);if(s.id==="S-R4-22")p.remediation.defer_rules.push({...p.remediation.defer_rules[0],id:"fixture-high-tier-defer",capability:"internal-high-tier"});});
     hashes.push(await receipts.policyArtifactHash(data));
     const result=engine.evaluate({identity_id:"agent:run-l1",action:s.action,effective_egress_protection:0,crossing_ceiling_protection:2})[0].result;
     eq([result.decision,result.rule_id,result.reason],[s.expect.decision,s.expect.rule_id,s.expect.reason]);
@@ -168,7 +189,10 @@ export async function offlineScenario(s,result,keys) {
   }else{
     assert.equal(typeof receipts.replayReceipt,"function","offline replay adapter requires replayReceipt");
     let artifact=policyData;
-    if(s.id==="S-AUD-05")artifact={...policyData,metadata:{...policyData.metadata,name:"synthetic-alternate"}};
+    if(s.id==="S-AUD-05"){
+      eq((await receipts.replayReceipt(receipt,keys,policyData)).code,"equivalent");
+      artifact=(await compileVariant(p=>p.metadata.name="synthetic-alternate")).data;
+    }
     if(s.id==="S-AUD-11"){
       // Synthetic verifier negative vector: change the recorded decision and then re-seal under ephemeral test key.
       const r=structuredClone(receipt); const key=JSON.parse(process.env.TEST_G3_GATEWAY_PRIVATE_JWK);
@@ -180,4 +204,3 @@ export async function offlineScenario(s,result,keys) {
     }else eq((await receipts.replayReceipt(receipt,keys,artifact)).code,s.expect.replay?.status ?? s.expect.verification.code);
   }
 }
-

@@ -1,4 +1,4 @@
-import policyData from "../policy/generated/data.json";
+import policyData from "../policy/generated/data.json" with { type: "json" };
 import { canonicalize, sha256Hex } from "../intent/canonical.js";
 
 const EGRESS_PROTECTION = { I: 3, II: 2, III: 1 };

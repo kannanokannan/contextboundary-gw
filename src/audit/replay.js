@@ -6,7 +6,7 @@ export function replayDecision(event, artifact) {
   const inputs = event.replay_inputs;
   const result = (decision, rule_id) => ({ decision, rule_id });
   if (event.rule_id === "E1") return null; // Cryptographic, not policy replay.
-  if (event.rule_id === "R5" || !inputs || !action || event.decision === "modify" || event.decision === "defer"
+  if (action?.type === "continuity" || !inputs || !action || event.decision === "modify" || event.decision === "defer"
       || action.type === "deferred.resume" || action.type === "session" || event.envelope_failing_dimension && event.envelope_failing_dimension !== "base_policy") return null;
   if (!identity) return result("deny", "R1");
   if (action.type === "discover") return result("allow", "R2");

@@ -185,9 +185,13 @@ async function handleDeferredResume(message, headers, env, ctx) {
     result = authOrEnvelopeFailure(identity, agentAuth.reason);
   } else {
     const record = await intentSession(env, sessionId).deferred(resumeToken);
-    const action = resumeAction(record, condition);
-    if (!record || record.identity_id !== identityId || !action) {
+    const ownedPending = record && record.identity_id === identityId && record.status === "pending";
+    const action = ownedPending ? resumeAction(record, condition) : null;
+    if (!ownedPending) {
       result = { ...closedEnvelopeResult(identity, "deferred_record_unavailable"), rule_id: "R4", reason: "deferred_record_unavailable", resume_token: resumeToken };
+    } else if (!action) {
+      result = { ...closedEnvelopeResult(identity, "resume_condition_unmet"), rule_id: "R4", reason: "resume_condition_unmet", resume_token: resumeToken };
+      r4Context = { resume_token: resumeToken, resulting_action_hash: await sha256Hex(canonicalize(record.action)) };
     } else {
       const baseResult = await evaluateBoundary(identityId, action, await readIntentSession(env, sessionId));
       const resumed = await intentSession(env, sessionId).resume({ resumeToken, identityId, action, baseResult, capability: capabilityRecord(action.capability) });
