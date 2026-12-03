@@ -53,7 +53,7 @@ npm run test:server-discover
 | Suite | Coverage | Local execution |
 | --- | --- | --- |
 | `test:conformance` | 60 scenarios: 49 policy (R1–R5), 11 audit | Local Worker |
-| `test:interception` | 32 assertions for discovery, invocation and response interception | Local Worker and local spy upstream |
+| `test:interception` | 56 assertions for discovery, invocation and response interception | Local Worker and local spy upstream |
 | `test:receipts` | 10 assertions for chained receipts and public-key verification | Node-only |
 | `test:intent-envelope` | 28 assertions for frozen declared-intent envelopes | Local Worker |
 | `test:r4` | 14 assertions for MODIFY and DEFER outcomes | Local Worker and local spy upstream |
@@ -83,6 +83,7 @@ See [`audit/verify-receipt.mjs`](audit/verify-receipt.mjs) and the runnable [AMS
 
 ## Current limitations
 
+- Response classification parses a single JSON-RPC response. A streamed (`text/event-stream`) upstream response is denied as unclassifiable; buffering and classifying streamed responses is planned.
 - This is a self-hosted reference implementation, not a hosted service; it is not deployed.
 - Independent conformance review has not been undertaken.
 - The gateway governs what passes through it. Agents that do not speak MCP, direct API calls that bypass the gateway, and side channels are outside its control. It is a control point, not a network perimeter.

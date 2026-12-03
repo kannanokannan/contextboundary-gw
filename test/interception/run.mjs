@@ -28,13 +28,14 @@ const upstream = createServer(async (request, response) => {
     : mode==="denied" ? {message:'api_secret = "credential-value-12345"',marker:"synthetic restricted-content marker"}
     : mode==="modified" ? {legacy_credential:'password = "credential-value-12345"',message:"synthetic ordinary note"}
     : { reached_upstream: true, tool: message.params?.name };
-  const raw=mode==="non-json" ? "synthetic malformed upstream bytes"
+  const raw=mode==="stream" ? "event: message\ndata: "+JSON.stringify({jsonrpc:"2.0",id:message.id,result:{message:"synthetic streamed result"}})+"\n\n"
+    : mode==="non-json" ? "synthetic malformed upstream bytes"
     : mode==="error" ? JSON.stringify({jsonrpc:"2.0",id:message.id,error:{code:-32000,message:"synthetic upstream error"}})
     : mode==="error-denied" ? JSON.stringify({jsonrpc:"2.0",id:message.id,error:{code:-32000,message:"synthetic upstream error",data:{message:'api_secret = "credential-value-12345"'}}})
     : mode==="error-modified" ? JSON.stringify({jsonrpc:"2.0",id:message.id,error:{code:-32000,message:"synthetic upstream error",legacy_credential:'password = "credential-value-12345"'}})
     : JSON.stringify({jsonrpc:"2.0",id:message.id,result});
   responses.set(message.id,raw);
-  response.writeHead(200, { "content-type": mode==="non-json"?"text/plain":"application/json" });
+  response.writeHead(200, { "content-type": mode==="stream"?"text/event-stream":mode==="non-json"?"text/plain":"application/json" });
   response.end(raw);
 });
 
@@ -137,6 +138,11 @@ try {
   assert.deepEqual([malformed.body.result.decision,malformed.body.result.rule_id,malformed.body.result.egress_tier_seen],["deny","R4","I"]);
   assert.equal(malformed.body.result.detector_id,"det:credential-pattern");
   assert.equal(malformed.raw.includes("synthetic malformed upstream bytes"),false);
+  const streamed=await responseFixture("stream");
+  assert.deepEqual([streamed.body.result.decision,streamed.body.result.rule_id,streamed.body.result.egress_tier_seen],["deny","R4","I"]);
+  assert.equal(streamed.body.result.detector_id,"det:credential-pattern");
+  assert.equal(streamed.raw.includes("synthetic streamed result"),false);
+  assert.equal(streamed.raw.includes("event: message"),false);
   const modified=await responseFixture("modified");
   assert.deepEqual(modified.body.result,{message:"synthetic ordinary note"});
   assert.equal(modified.receipt.events[2].decision,"modify");
@@ -154,7 +160,7 @@ try {
   seal.event_hash=await sha256Hex(canonicalize(unsigned(seal)));
   seal.seal_sig=await signGatewaySeal({private_jwk:r6.gateway.private_jwk},unsigned(seal));
   assert.equal((await verifyReceipt(invalid,keys)).code,"agent_sig_invalid");
-  console.log(JSON.stringify({ status: "green", assertions: 51, upstream_calls: calls.length }, null, 2));
+  console.log(JSON.stringify({ status: "green", assertions: 56, upstream_calls: calls.length }, null, 2));
 } finally {
   worker.kill();
   worker.stdout.destroy();
