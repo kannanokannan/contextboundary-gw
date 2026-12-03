@@ -20,8 +20,13 @@ const spy = createServer(async (request,response)=>{
   response.setHeader("content-type","application/json");
   if(request.method==="GET"){response.end(JSON.stringify(calls));return;}
   const chunks=[];for await(const chunk of request)chunks.push(chunk);
-  calls.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-  response.end(JSON.stringify({jsonrpc:"2.0",id:"spy",result:{reached_upstream:true}}));
+  const message=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const result=message.id==="S-AUD-08" ? {message:"synthetic ordinary note"}
+    : message.id==="S-AUD-09" ? {message:'api_secret = "credential-value-12345"',label:"synthetic restricted-content marker"}
+    : {reached_upstream:true};
+  const raw=JSON.stringify({jsonrpc:"2.0",id:message.id,result});
+  calls.push({...message,stub_result:result,stub_response:raw});
+  response.end(raw);
 });
 spy.listen(0,"127.0.0.1"); await once(spy,"listening");
 const spyUrl="http://127.0.0.1:"+spy.address().port+"/mcp";

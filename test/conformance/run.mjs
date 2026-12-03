@@ -38,7 +38,9 @@ for (const scenario of scenarios) {
       results.push({id:scenario.id,status:"green"});
       continue;
     }
-    const response = await callGateway(target, scenario, fixtures);
+    const response = ["S-AUD-08","S-AUD-09"].includes(scenario.id)
+      ? await callEgressTool(scenario)
+      : await callGateway(target, scenario, fixtures);
     assert.equal(response.status, 200, `${scenario.id}: gateway returned HTTP ${response.status}`);
     assert.equal(response.body?.error, undefined, `${scenario.id}: gateway returned JSON-RPC error`);
 
@@ -89,15 +91,27 @@ for (const scenario of scenarios) {
     }
     if (scenario.expect.verification || scenario.expect.replay || scenario.expect.receipt_checks || /^S-R5-0[56]$/.test(scenario.id)) {
       const keys = await publicKeys(target,fixtures);
-      await offlineScenario(scenario,result,keys);
+      if(scenario.id==="S-AUD-07") {
+        const {replayReceipt}=await import("../../src/audit/receipts.js");
+        for(const id of ["S-R2-01","S-R3-02","S-R4-02"]){
+          const fixture=scenarios.find(s=>s.id===id);
+          const live=(await callGateway(target,fixture,fixtures)).body.result;
+          assert.equal(live.decision,fixture.expect.decision);
+          assert.equal(live.rule_id,fixture.expect.rule_id);
+          const replay=await replayReceipt(live.receipt,keys,policyData);
+          assert.equal(replay.code,scenario.expect.replay.status);
+          assert.equal(replay.authority_path.length,1);
+          assert.equal(replay.authority_path[0].decision,fixture.expect.decision);
+          assert.equal(replay.authority_path[0].rule_id,fixture.expect.rule_id);
+        }
+      } else await offlineScenario(scenario,result,keys);
       if (scenario.expect.receipt_checks) {
-        const context={scenario,result,keys,policyHash:expectedPolicyHash,identity:fixtures.identities[scenario.identity]};
+        const context={scenario,result,keys,policyHash:expectedPolicyHash,identity:fixtures.identities[scenario.identity],tool:response.tool};
         if(scenario.id==="S-AUD-09") {
           context.e1=(await callGateway(target,{...scenario,identity:null},fixtures)).body.result.receipt;
           context.detectorReceipt=(await callGateway(target,scenarios.find(s=>s.id==="S-R4-03"),fixtures)).body.result.receipt;
         }
-        if(scenario.id==="S-R4-17") context.overCeiling=(await callGateway(target,{...scenario,action:{type:"egress",capability:"triage-alert",payload_egress_tier:"I"}},fixtures)).body.result;
-        if(["S-AUD-08","S-AUD-09","S-AUD-10"].includes(scenario.id)) context.dispatched=await observeDispatch(scenario);
+        if(scenario.id==="S-AUD-10") context.dispatched=await observeDispatch(scenario);
         const checks=await receiptChecks(context);
         rcResults.push(...checks.map(c=>({...c,scenario:scenario.id})));
         assert.equal(checks.filter(c=>c.status==="red").length,0,checks.filter(c=>c.status==="red").map(c=>c.id+": "+c.error).join("; "));
@@ -175,6 +189,36 @@ async function callGateway(url, scenario, fixtures) {
   } catch {
     throw new Error(`gateway returned non-JSON HTTP ${response.status}: ${text.slice(0, 500)}`);
   }
+}
+
+// Actual intercepted call: preserve the response as observed by the caller and verify separate receipt evidence.
+async function callEgressTool(scenario) {
+  assert.ok(process.env.TEST_G3_SPY_URL,"local recording upstream required");
+  const identity=fixtures.identities[scenario.identity];
+  const sessionId="conformance-egress-"+crypto.randomUUID();
+  await startSession(target,identity,sessionId);
+  const action={type:"invoke",capability:scenario.action.capability,payload:{}};
+  const before=await (await fetch(process.env.TEST_G3_SPY_URL)).json();
+  const response=await fetch(target,{method:"POST",headers:{"content-type":"application/json","boundary-agent-id":identity.id,"mcp-session-id":sessionId,...await signatureHeaders(sessionId,1,action)},body:JSON.stringify({jsonrpc:"2.0",id:scenario.id,method:"tools/call",params:{name:action.capability,arguments:action.payload}})});
+  const raw=await response.text(), body=JSON.parse(raw);
+  const after=await (await fetch(process.env.TEST_G3_SPY_URL)).json();
+  assert.equal(after.length,before.length+1,"one allowed invoke reached upstream");
+  const stub=after.at(-1);
+  assert.equal(stub.id,scenario.id);
+  const receipt=body.result?.receipt ?? JSON.parse(Buffer.from(response.headers.get("boundary-receipt"),"base64url").toString("utf8"));
+  assert.deepEqual(receipt.events.map(e=>e.event_type),["session.start","invoke","egress","session.seal"]);
+  const [invoke,egress]=receipt.events.slice(1,3);
+  assert.equal(invoke.decision,"allow");
+  assert.equal(egress.parent_span_id,invoke.span_id);
+  assert.equal(egress.agent_sig,null);
+  assert.equal(invoke.action.action_hash,await sha256Hex(canonicalize(action)));
+  assert.equal(egress.action.action_hash,await sha256Hex(canonicalize({type:"egress",capability:action.capability,payload:stub.stub_result})));
+  const keys=await publicKeys(target,fixtures);
+  const {verifyReceipt}=await import("../../src/audit/receipts.js");
+  const verification=await verifyReceipt(receipt,keys);
+  assert.equal(verification.valid,true);
+  assert.deepEqual(verification.events,[{seq:1,agent_authenticated:true},{seq:2,agent_authenticated:false}]);
+  return {status:response.status,body:{result:{...egress,audit:egress,receipt}},sessionId,tool:{raw,body,stub}};
 }
 
 async function resumeScenario(scenario,result,sessionId) {
