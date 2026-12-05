@@ -2,14 +2,14 @@
 
 ## Verdict: PASS
 
-Counts: 60 total; 60 green; 0 red; 0 xfail; 0 xpass.
+Counts: 65 total; 65 green; 0 red; 0 xfail; 0 xpass.
 
 Policy artifact hash: `2617f27ece88c0338f6fbf06967b8a19f9a373b06c9e9ceb41df46205bba73d7`
 Policy hash verified on 51 responses.
 
 Scenario inputs are synthetic. Decisions are produced by the reference gateway and are reproducible from a clean clone.
 
-Coverage: these scenarios exercise families R1-R5 and audit. R6 agent identity is proved by `npm run test:r6` and the intent-envelope suite, not by the scenarios below. Adversarial scenarios are authored in this repository; no external red team has reviewed them.
+Coverage: these scenarios exercise families R1-R5, audit and closed-by-default mediation. R6 agent identity is proved by `npm run test:r6` and the intent-envelope suite, not by the scenarios below. Adversarial scenarios are authored in this repository; no external red team has reviewed them.
 
 ## By family
 
@@ -21,6 +21,7 @@ Coverage: these scenarios exercise families R1-R5 and audit. R6 agent identity i
 | R4 | 21 | 0 | 0 | 0 |
 | R5 | 6 | 0 | 0 | 0 |
 | AUD | 11 | 0 | 0 | 0 |
+| MED | 5 | 0 | 0 | 0 |
 
 ## By scenario
 
@@ -86,6 +87,11 @@ Coverage: these scenarios exercise families R1-R5 and audit. R6 agent identity i
 | S-R5-04 | green | - |
 | S-AUD-01 | green | - |
 | S-AUD-02 | green | - |
+| S-MED-01 | green | - |
+| S-MED-02 | green | - |
+| S-MED-03 | green | - |
+| S-MED-04 | green | - |
+| S-MED-05 | green | - |
 
 ## Receipt checks
 
