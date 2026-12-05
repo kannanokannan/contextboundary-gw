@@ -41,3 +41,13 @@ contextboundary-gw is a security-relevant component whose policy decisions are e
 - **Exposure:** no known deployments.
 - **Regression tests:** conformance scenarios S-AUD-08 and S-AUD-09; the interception suite's response-path tests.
 - **Action:** upgrade to v2.0.0.
+
+### Router forwarded unevaluated requests (fixed in v2.1.0)
+
+- **Affected:** v2.0.0 and earlier.
+- **Issue:** the router evaluated only `tools/call`, `tools/list`, `server/discover` and the `boundary/*` methods, and forwarded every other request to the upstream unevaluated. That included JSON-RPC batch bodies, which could contain `tools/call`; methods such as `resources/read` and `prompts/get`, whose content was never classified; requests whose `mcp-method` header disagreed with the body; and non-POST methods carrying a body. Whether a forwarded request then acted depended on the upstream, not on the gateway. This broke ContextBoundary's closed-by-default requirement (policy spec §1).
+- **Fix:** v2.1.0 closes the router by default. Batches are rejected. The `mcp-method` header must match the body. Only `initialize`, `ping` and `notifications/*` pass through, forwarded as the gateway parsed them rather than as raw bytes. Every other method is refused with `ungoverned_method`, including MCP resources and prompts, until they are governed. Only `POST` and `DELETE` (session termination, without a body) reach the upstream.
+- **Found by:** internal review while refreshing the AARM gap analysis (G4). Fixed 2026-12-05.
+- **Exposure:** no known deployments.
+- **Regression tests:** the interception suite's router-closure tests, which assert refusal and that the upstream receives nothing.
+- **Action:** upgrade to v2.1.0.
