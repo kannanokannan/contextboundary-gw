@@ -60,7 +60,17 @@ export default {
 
     if (request.method === "POST") {
       const message = await readJsonRpcMessage(request);
-      const method = message?.method ?? request.headers.get("mcp-method");
+      if (Array.isArray(message)) {
+        return jsonRpcError(null, -32600, "batch requests are not supported");
+      }
+      if (!message || typeof message.method !== "string") {
+        return jsonRpcError(message?.id ?? null, -32600, "Invalid JSON-RPC request");
+      }
+      const method = message.method;
+      const headerMethod = request.headers.get("mcp-method");
+      if (headerMethod !== null && headerMethod !== method) {
+        return jsonRpcError(message.id ?? null, -32600, "Invalid JSON-RPC request");
+      }
 
       if (method === "boundary/evaluate" || method === "boundary/benchmark") {
         return message
@@ -97,6 +107,10 @@ export default {
           ? handleServerDiscover(message, request.headers, env)
           : jsonRpcError(null, -32600, "Invalid JSON-RPC request");
       }
+      if (method === "initialize" || method === "ping" || method.startsWith("notifications/")) {
+        return proxyMcpRequest(request, env, { method });
+      }
+      return jsonRpcError(message.id ?? null, -32601, "Method not found", { reason: "ungoverned_method" });
     }
 
     return proxyMcpRequest(request, env);
@@ -231,7 +245,7 @@ async function handleToolCall(message, headers, env, ctx) {
     method: "POST",
     headers,
     body: JSON.stringify({ ...message, params: { ...message.params, name: forwarded.capability, arguments: forwarded.payload ?? {} } })
-  }), env);
+  }), env, { method: "tools/call", name: forwarded.capability });
   let upstreamMessage;
   try {
     upstreamMessage = await upstream.clone().json();
@@ -321,7 +335,7 @@ async function handleToolList(message, headers, request, env, ctx) {
     return jsonRpcResult(message.id ?? null, { ...discovery, audit: discoveryAudit.audit, tools: [] });
   }
 
-  const upstreamResponse = await proxyMcpRequest(request, env);
+  const upstreamResponse = await proxyMcpRequest(request, env, { method: "tools/list" });
   let upstreamMessage;
   try {
     upstreamMessage = await upstreamResponse.json();
@@ -562,11 +576,16 @@ function emitAudit(env, audit, receipt = null, ctx = null) {
   if (receipt && ctx?.waitUntil) ctx.waitUntil(exportOtlpReceipt(receipt, env));
 }
 
-async function proxyMcpRequest(request, env) {
+async function proxyMcpRequest(request, env, routing = null) {
   const upstream = upstreamUrl(env);
   const headers = new Headers(request.headers);
   headers.delete("host");
   headers.delete("content-length");
+  if (routing) {
+    headers.set("mcp-method", routing.method);
+    headers.delete("mcp-name");
+    if (routing.name !== undefined) headers.set("mcp-name", routing.name);
+  }
   for (const header of ["boundary-agent-id", "boundary-agent-key-id", "boundary-agent-signature", "boundary-agent-nonce", "boundary-agent-timestamp", "boundary-agent-seq", "boundary-owner-proof"]) headers.delete(header);
 
   const upstreamRequest = new Request(upstream, {
@@ -606,8 +625,8 @@ function jsonRpcResult(id, result) {
   return jsonResponse({ jsonrpc: "2.0", id, result });
 }
 
-function jsonRpcError(id, code, message) {
-  return jsonResponse({ jsonrpc: "2.0", id, error: { code, message } });
+function jsonRpcError(id, code, message, data) {
+  return jsonResponse({ jsonrpc: "2.0", id, error: { code, message, ...(data === undefined ? {} : { data }) } });
 }
 
 async function readJsonRpcMessage(request) {

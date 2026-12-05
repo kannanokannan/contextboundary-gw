@@ -13,6 +13,7 @@ import { verifyReceipt } from "../../src/audit/receipts.js";
 import { canonicalize, sha256Hex } from "../../src/intent/canonical.js";
 import { signGatewaySeal } from "../../src/identity/gateway-key.js";
 const calls = [];
+const routingHeaders = [];
 const responses = new Map();
 const testSealKey = process.env.TEST_AUDIT_SEAL_KEY;
 if (!testSealKey) throw new Error("TEST_AUDIT_SEAL_KEY is required for the local interception test");
@@ -22,6 +23,7 @@ const upstream = createServer(async (request, response) => {
   const body = await readBody(request);
   const message = JSON.parse(body);
   calls.push(message);
+  routingHeaders.push({ method: request.headers["mcp-method"], name: request.headers["mcp-name"] });
   const mode=message.params?.arguments?.fixture;
   const result = message.method === "tools/list"
     ? { tools: [{ name: "triage-alert" }, { name: "apply-change" }, { name: "read-secrets" }] }
@@ -62,6 +64,7 @@ try {
   const allowed = await call(gateway, "agent:run-l1", "tools/call", { name: "triage-alert", arguments: { ticket: "INC-42137" } }, allowedSession, await signedHeaders(r6, { sessionId: allowedSession, seq: 1, action: { type: "invoke", capability: "triage-alert", payload: { ticket: "INC-42137" } } }));
   assert.equal(allowed.result.reached_upstream, true, "ALLOW must reach upstream");
   assert.equal(calls.length, 1, "only the ALLOW call may reach the spy");
+  assert.deepEqual(routingHeaders[0], { method: "tools/call", name: "triage-alert" });
 
   const stepUpSession = `intercept-${crypto.randomUUID()}`;
   await startSession(gateway, stepUpSession);
@@ -160,7 +163,34 @@ try {
   seal.event_hash=await sha256Hex(canonicalize(unsigned(seal)));
   seal.seal_sig=await signGatewaySeal({private_jwk:r6.gateway.private_jwk},unsigned(seal));
   assert.equal((await verifyReceipt(invalid,keys)).code,"agent_sig_invalid");
-  console.log(JSON.stringify({ status: "green", assertions: 56, upstream_calls: calls.length }, null, 2));
+  // Closed router: refusals leave the recording upstream untouched.
+  async function refused(body, code, extraHeaders = {}, expected = {}) {
+    const before = calls.length;
+    const response = await fetch(gateway, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...extraHeaders },
+      body: JSON.stringify(body)
+    });
+    const reply = await response.json();
+    assert.equal(reply.error?.code, code);
+    assert.equal(calls.length, before, "refused request must not reach the spy");
+    for (const [key, value] of Object.entries(expected)) assert.deepEqual(reply.error[key], value);
+  }
+  const rpc = (method, params = {}) => ({ jsonrpc: "2.0", id: "router-" + method, method, params });
+  await refused([rpc("tools/call", { name: "triage-alert" })], -32600, {}, { message: "batch requests are not supported" });
+  await refused(rpc("resources/read"), -32601, {}, { data: { reason: "ungoverned_method" } });
+  await refused(rpc("prompts/get"), -32601, {}, { data: { reason: "ungoverned_method" } });
+  await refused(rpc("ping"), -32600, { "mcp-method": "tools/call" });
+  await refused({ jsonrpc: "2.0", id: "invalid" }, -32600);
+  for (const method of ["initialize", "ping"]) {
+    const before = calls.length;
+    const reply = await call(gateway, null, method, {}, undefined, { "mcp-name": "unused" });
+    assert.equal(reply.result?.reached_upstream, true);
+    assert.equal(calls.length, before + 1);
+    assert.equal(calls.at(-1).method, method);
+    assert.deepEqual(routingHeaders.at(-1), { method, name: undefined });
+  }
+  console.log(JSON.stringify({ status: "green", assertions: 80, upstream_calls: calls.length }, null, 2));
 } finally {
   worker.kill();
   worker.stdout.destroy();
