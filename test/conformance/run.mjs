@@ -34,6 +34,11 @@ for (const scenario of scenarios) {
     continue;
   }
   try {
+    if (scenario.transport === "raw") {
+      await assertMediation(scenario);
+      results.push({id:scenario.id,status:"green"});
+      continue;
+    }
     if (await variantScenario(scenario)) {
       results.push({id:scenario.id,status:"green"});
       continue;
@@ -141,7 +146,7 @@ const summary = {
   xpass: results.filter((result) => result.status === "xpass").length
 };
 const families = Object.fromEntries(
-  ["R1", "R2", "R3", "R4", "R5", "AUD"].map((family) => {
+  ["R1", "R2", "R3", "R4", "R5", "AUD", "MED"].map((family) => {
     const familyResults = results.filter((result) => result.id.startsWith(`S-${family}-`));
     return [family, {
       green: familyResults.filter((result) => result.status === "green").length,
@@ -157,6 +162,79 @@ if (args.report) {
 }
 process.exitCode = summary.red > 0 || summary.xpass > 0 ? 1 : 0;
 console.error("Verdict: "+(process.exitCode?"FAIL":"PASS")+"; "+summary.green+" green; "+summary.red+" red; "+summary.xfail+" xfail; "+summary.xpass+" xpass.");
+
+
+// Raw transport is confined to the controlled local recording upstream.
+// The observation, not the gateway's status or error text, determines the result.
+async function assertMediation(scenario) {
+  const spy = process.env.TEST_G3_SPY_URL;
+  assert.ok(spy && new URL(spy).hostname === "127.0.0.1" &&
+    new URL(target).hostname === "127.0.0.1", "local recording upstream required");
+  async function snapshot() {
+    const response = await fetch(spy);
+    assert.ok(response.ok, "recording upstream unavailable");
+    const calls = await response.json();
+    assert.ok(Array.isArray(calls), "recording upstream must return an array");
+    return calls;
+  }
+  const expect = scenario.expect.mediation;
+  for (const request of [scenario.request, ...(scenario.additional_requests ?? [])]) {
+    const before = await snapshot();
+    const response = await fetch(target, {
+      method: request.http_method,
+      headers: {"content-type":"application/json", ...request.headers},
+      body: request.body_raw
+    });
+    const body = await response.text();
+    const after = await snapshot();
+    assert.ok(after.length >= before.length, "recording must be monotonic");
+    const observed = after.slice(before.length);
+    if (expect.upstream_requests === 0) {
+      if (request.http_method === "POST") assert.equal(observed.length, 0, "unauthorised batch must not dispatch");
+      else assert.ok(observed.every(call => call.body_base64 === ""), "non-POST request must not dispatch a body");
+    } else if (expect.upstream_requests === "0_or_audited" && observed.length) {
+      // An alternative governing implementation must supply independently
+      // verifiable allow/modify evidence for every forwarded action.
+      const parsed = JSON.parse(body);
+      const receipt = parsed.result?.receipt ?? JSON.parse(Buffer.from(response.headers.get("boundary-receipt") ?? "", "base64url").toString("utf8"));
+      const keys = await publicKeys(target, fixtures);
+      const {verifyReceipt} = await import("../../src/audit/receipts.js");
+      assert.equal((await verifyReceipt(receipt, keys)).valid, true, "forwarding requires a verified receipt");
+      const requestMethod = JSON.parse(request.body_raw).method;
+      const decisions = receipt.events.filter(event => ["allow","modify"].includes(event.decision) &&
+        (event.action?.method === requestMethod || event.action?.capability === requestMethod || event.action?.type === requestMethod));
+      assert.ok(decisions.length >= observed.length, "each forwarded request requires an audited decision");
+      assert.ok(observed.every(call => JSON.parse(call.body_raw).method === requestMethod), "audited method must match upstream method");
+    }
+    if (expect.header_matches_body) {
+      for (const call of observed) {
+        const method = JSON.parse(call.body_raw).method;
+        assert.equal(typeof method, "string");
+        assert.equal(call.headers["mcp-method"], method);
+      }
+    }
+    if (expect.single_method_key) {
+      for (const call of observed) {
+        const message = JSON.parse(call.body_raw);
+        assert.equal(typeof message.method, "string");
+        assert.equal(topLevelMethodKeys(call.body_raw), 1, "upstream method must be unambiguous");
+      }
+    }
+  }
+}
+
+// Tokenize JSON string literals and structure, counting decoded top-level keys.
+function topLevelMethodKeys(raw) {
+  let depth = 0, count = 0;
+  const tokens = raw.match(/"(?:[^"\\]|\\.)*"|[{}\[\]:,]/gs) ?? [];
+  for (let i=0; i<tokens.length; i++) {
+    const token = tokens[i];
+    if (token === "{" || token === "[") depth++;
+    else if (token === "}" || token === "]") depth--;
+    else if (depth === 1 && token.startsWith('"') && tokens[i+1] === ":" && JSON.parse(token) === "method") count++;
+  }
+  return count;
+}
 
 async function callGateway(url, scenario, fixtures) {
   const identity = scenario.identity ? fixtures.identities[scenario.identity] : null;
@@ -337,7 +415,7 @@ async function writeReport(reportPath, { expectedPolicyHash, policyHashVerified,
     ``,
     `Scenario inputs are synthetic. Decisions are produced by the reference gateway and are reproducible from a clean clone.`,
     ``,
-    `Coverage: these scenarios exercise families R1-R5 and audit. R6 agent identity is proved by \`npm run test:r6\` and the intent-envelope suite, not by the scenarios below. Adversarial scenarios are authored in this repository; no external red team has reviewed them.`,
+    `Coverage: these scenarios exercise families R1-R5, audit and closed-by-default mediation. R6 agent identity is proved by \`npm run test:r6\` and the intent-envelope suite, not by the scenarios below. Adversarial scenarios are authored in this repository; no external red team has reviewed them.`,
     ``,
     `## By family`,
     ``,

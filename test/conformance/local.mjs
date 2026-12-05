@@ -18,14 +18,23 @@ const r6 = await createEphemeralR6Fixtures();
 const calls = [];
 const spy = createServer(async (request,response)=>{
   response.setHeader("content-type","application/json");
-  if(request.method==="GET"){response.end(JSON.stringify(calls));return;}
+  if(request.method==="GET" && request.url==="/recording"){response.end(JSON.stringify(calls));return;}
   const chunks=[];for await(const chunk of request)chunks.push(chunk);
-  const message=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const rawBody=Buffer.concat(chunks);
+  const observed={http_method:request.method,body_raw:rawBody.toString("utf8"),body_base64:rawBody.toString("base64"),headers:{"mcp-method":request.headers["mcp-method"]??null,"mcp-name":request.headers["mcp-name"]??null}};
+  // Record every upstream request before attempting to parse it.
+  const entry={...observed};
+  calls.push(entry);
+  let message;
+  try {message=JSON.parse(observed.body_raw);} catch {
+    response.end(JSON.stringify({jsonrpc:"2.0",id:null,result:{reached_upstream:true}}));return;
+  }
+  message=message??{};
   const result=message.id==="S-AUD-08" ? {message:"synthetic ordinary note"}
     : message.id==="S-AUD-09" ? {message:'api_secret = "credential-value-12345"',label:"synthetic restricted-content marker"}
     : {reached_upstream:true};
   const raw=JSON.stringify({jsonrpc:"2.0",id:message.id,result});
-  calls.push({...message,stub_result:result,stub_response:raw});
+  Object.assign(entry,message,observed,{stub_result:result,stub_response:raw});
   response.end(raw);
 });
 spy.listen(0,"127.0.0.1"); await once(spy,"listening");
@@ -47,7 +56,7 @@ try {
   const suite = spawn(process.execPath, [resolve(__dirname, "run.mjs"), "--target", target, ...process.argv.slice(2)], {
     cwd: repoRoot,
     stdio: "inherit",
-    env: { ...process.env, TEST_R6_AGENT_PRIVATE_JWK: JSON.stringify(r6.agent.private_jwk), TEST_R6_AGENT_KEY_ID: r6.keyId, TEST_R6_OWNER_BOOTSTRAP_KEY: ownerBootstrapKey, TEST_G3_GATEWAY_PRIVATE_JWK: JSON.stringify(r6.gateway.private_jwk), TEST_G3_SPY_URL:spyUrl }
+    env: { ...process.env, TEST_R6_AGENT_PRIVATE_JWK: JSON.stringify(r6.agent.private_jwk), TEST_R6_AGENT_KEY_ID: r6.keyId, TEST_R6_OWNER_BOOTSTRAP_KEY: ownerBootstrapKey, TEST_G3_GATEWAY_PRIVATE_JWK: JSON.stringify(r6.gateway.private_jwk), TEST_G3_SPY_URL:spyUrl.replace(/\/mcp$/, "/recording") }
   });
   const [code] = await once(suite, "exit");
   process.exitCode = code ?? 1;
