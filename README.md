@@ -53,7 +53,7 @@ npm run test:server-discover
 | Suite | Coverage | Local execution |
 | --- | --- | --- |
 | `test:conformance` | 60 scenarios: 49 policy (R1–R5), 11 audit | Local Worker |
-| `test:interception` | 80 assertions for discovery, invocation, response interception and router closure | Local Worker and local spy upstream |
+| `test:interception` | 93 assertions for discovery, invocation, response interception and router closure | Local Worker and local spy upstream |
 | `test:receipts` | 10 assertions for chained receipts and public-key verification | Node-only |
 | `test:intent-envelope` | 28 assertions for frozen declared-intent envelopes | Local Worker |
 | `test:r4` | 14 assertions for MODIFY and DEFER outcomes | Local Worker and local spy upstream |
@@ -73,7 +73,7 @@ npm run test:server-discover
 
 - `tools/call` is evaluated before forwarding; only an `allow` decision is proxied upstream. The upstream response is then classified under R4 (policy-bound endpoint ceiling, capability floor, detectors) before it is released; only an `allow` or `modify` decision releases it.
 - `tools/list` is evaluated; a non-ALLOW result returns an empty list, and an allowed upstream list is filtered to permitted capabilities and envelope scope.
-- The POST router is closed by default. Only `initialize`, `ping` and `notifications/*` pass through without policy evaluation. Other non-governed methods, including resources and prompts, are refused. Batch requests are not supported. Forwarding strips boundary identity and signature headers.
+- The POST router is closed by default. Only `initialize`, `ping` and `notifications/*` pass through without policy evaluation. Other non-governed methods, including resources and prompts, are refused. Batch requests are not supported. A pass-through request is forwarded as the gateway parsed it, not as raw bytes. Other HTTP methods are refused, except `DELETE` (session termination), which is forwarded without a body. Forwarding strips boundary identity and signature headers.
 
 The gateway also handles `server/discover`, `boundary/evaluate`, `boundary/benchmark`, `boundary/session.start`, and `boundary/deferred.resume` locally.
 
@@ -92,7 +92,6 @@ See [`audit/verify-receipt.mjs`](audit/verify-receipt.mjs) and the runnable [AMS
 ## Current limitations
 
 - MCP resources and prompts are refused, not governed. Governing them (identity on the request, R4 on the content) is planned.
-
 - Response classification parses a single JSON-RPC response. A streamed (`text/event-stream`) upstream response is denied as unclassifiable; buffering and classifying streamed responses is planned.
 - This is a self-hosted reference implementation, not a hosted service; it is not deployed.
 - Independent conformance review has not been undertaken.

@@ -108,12 +108,20 @@ export default {
           : jsonRpcError(null, -32600, "Invalid JSON-RPC request");
       }
       if (method === "initialize" || method === "ping" || method.startsWith("notifications/")) {
-        return proxyMcpRequest(request, env, { method });
+        // Forward the parsed message, never the original bytes, so the upstream reads exactly what was routed.
+        return proxyMcpRequest(new Request(request.url, { method: "POST", headers: request.headers, body: JSON.stringify(message) }), env, { method });
       }
       return jsonRpcError(message.id ?? null, -32601, "Method not found", { reason: "ungoverned_method" });
     }
 
-    return proxyMcpRequest(request, env);
+    if (request.method === "DELETE") {
+      // MCP session termination: forwarded without a body or routing headers.
+      const headers = new Headers(request.headers);
+      headers.delete("mcp-method");
+      headers.delete("mcp-name");
+      return proxyMcpRequest(new Request(request.url, { method: "DELETE", headers }), env);
+    }
+    return withCors(new Response(JSON.stringify({ error: "Method not allowed" }), { status: 405, headers: { "content-type": "application/json; charset=utf-8", allow: "GET, POST, DELETE, OPTIONS" } }));
   }
 };
 
